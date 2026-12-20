@@ -33,7 +33,8 @@ const STEP = 1 / 60;            // simulation step in seconds; motion is per sec
 const W = 1280, H = 720;        // logical size: landscape
 const FONT = '"Noto Sans KR","Apple SD Gothic Neo","Malgun Gothic","WenQuanYi Zen Hei",sans-serif';
 const TITLE = 'Catapult Forge FP';
-const CONTROLS = ['좌우로 끌어 방향, 아래로 당겨 세기, 놓으면 발사 (터치·마우스)', '키보드: ← → 방향 · ↑ ↓ 세기 · Space 발사 · R 요새 다시', 'M: 소리 끄기'];
+const LEVEL_TIPS = ['주황색으로 빛나는 균열이 약점: 거기를 맞히면 와르르', '보라 화살표가 뜬 괴물은 쏠 때마다 다가와요. 보라 선을 넘으면 실패', '오우거(큰 괴물)는 더 세게 맞아야 쓰러져요', '회색 돌은 거의 안 깨져요. 위에서 떨어뜨려 깔아뭉개세요', '첫 기둥을 넘어뜨리면 뒤로 도미노처럼 쓰러져요', '높은 곳은 세게, 멀리 흩어진 괴물은 하나씩', '돌 성벽 너머는 높이 띄워 넘기세요', '지금까지 배운 걸 다 써야 해요'];
+const LEGEND = '주황 균열 = 약점  ·  회색 = 돌(단단함)  ·  보라 화살표 = 다가오는 괴물  ·  보라 선 = 넘으면 실패';
 const clock = window.GAME_CLOCK || { now: () => performance.now() / 1000 };
 const CHEAP = params.get('render') === 'cheap';
 let seed;
@@ -137,6 +138,8 @@ const mat = {
   moss: new THREE.MeshLambertMaterial({ color: C.moss }),
   wood: new THREE.MeshLambertMaterial({ color: C.wood }),
   woodDark: new THREE.MeshLambertMaterial({ color: C.woodDark }),
+  rock: new THREE.MeshLambertMaterial({ color: '#7d828a' }),
+  rockDark: new THREE.MeshLambertMaterial({ color: '#5c6068' }),
   weak: new THREE.MeshLambertMaterial({ color: C.wood, emissive: 0xff6a10, emissiveIntensity: 0.55 }),
   crack: new THREE.MeshBasicMaterial({ color: C.forge }),
   mon: new THREE.MeshLambertMaterial({ color: C.mon }),
@@ -151,6 +154,7 @@ const mat = {
   danger: new THREE.MeshBasicMaterial({ color: C.violet, transparent: true, opacity: 0.55 }),
   ember: new THREE.MeshBasicMaterial({ color: C.forgeHot }),
   splinter: new THREE.MeshLambertMaterial({ color: C.woodLight }),
+  rubble: new THREE.MeshLambertMaterial({ color: '#7d828a' }),
   smoke: new THREE.MeshBasicMaterial({ color: C.violet, transparent: true, opacity: 0.5 }),
 };
 const ground = new THREE.Mesh(new THREE.PlaneGeometry(400, 400), mat.moss); ground.rotation.x = -Math.PI / 2; scene3.add(ground);
@@ -196,12 +200,12 @@ const dots = []; for (let i = 0; i < 14; i++) { const d = new THREE.Mesh(new THR
 // ---- Figures for bodies --------------------------------------------------------------------
 function makeWood(b) {
   const [w, h, d] = b.size, g = new THREE.Group();
-  const m = new THREE.Mesh(new THREE.BoxGeometry(w, h, d), b.weak ? mat.weak : mat.wood); g.add(m);
+  const m = new THREE.Mesh(new THREE.BoxGeometry(w, h, d), b.weak ? mat.weak : b.stone ? mat.rock : mat.wood); g.add(m);
   const edges = new THREE.LineSegments(new THREE.EdgesGeometry(m.geometry), new THREE.LineBasicMaterial({ color: C.ink })); g.add(edges);
   // plank seams along the long side
   const long = Math.max(w, h, d), n = Math.max(1, Math.floor(Math.min(w, h, d) / 0.18));
   for (let i = 1; i <= Math.min(n, 3); i++) {
-    const s = new THREE.Mesh(new THREE.BoxGeometry(w === long ? w * 0.96 : 0.02, h === long ? h * 0.96 : 0.02, 0.02), mat.woodDark);
+    const s = new THREE.Mesh(new THREE.BoxGeometry(w === long ? w * 0.96 : 0.02, h === long ? h * 0.96 : 0.02, 0.02), b.stone ? mat.rockDark : mat.woodDark);
     s.position.set(w === long ? 0 : -w / 2 + w * i / (n + 1), h === long ? 0 : -h / 2 + h * i / (n + 1), d / 2 + 0.011); g.add(s);
   }
   if (b.weak) { // the weak point: a glowing forge crack on the faces the catapult sees
@@ -288,7 +292,7 @@ function stepCamera(dt) {
 
 // ---- Events and effects -----------------------------------------------------------------------
 function burst(x, y, z, n, kind, spread) {
-  const geo = kind === 'splinter' ? new THREE.BoxGeometry(0.3, 0.06, 0.06) : kind === 'smoke' ? new THREE.SphereGeometry(0.2, 6, 6) : new THREE.BoxGeometry(0.06, 0.06, 0.06);
+  const geo = kind === 'splinter' ? new THREE.BoxGeometry(0.3, 0.06, 0.06) : kind === 'rubble' ? new THREE.BoxGeometry(0.16, 0.14, 0.16) : kind === 'smoke' ? new THREE.SphereGeometry(0.2, 6, 6) : new THREE.BoxGeometry(0.06, 0.06, 0.06);
   for (let i = 0; i < n; i++) {
     const m = new THREE.Mesh(geo, mat[kind]); m.position.set(x, y, z); scene3.add(m);
     state.parts3.push({ m, v: new THREE.Vector3((rng() - 0.5) * spread, rng() * spread, (rng() - 0.5) * spread), life: 0.8 + rng() * 0.6, kind, spin: rng() * 8 });
@@ -301,7 +305,7 @@ function handleEvents() {
     if (e.type === 'hit') { state.slow = tune.slowmoTime; state.flash = 1; forgeLight.position.set(e.x, e.y + 0.5, e.z + 0.8); forgeLight.intensity = 30; state.cam = 'hold'; state.holdT = 0; }
     else if (e.type === 'impact') sfx.thud(e.imp);
     else if (e.type === 'break') {
-      sfx.crack(); burst(e.x, e.y, e.z, 10, 'splinter', 6); if (e.weak) burst(e.x, e.y, e.z, 12, 'ember', 5);
+      sfx.crack(); burst(e.x, e.y, e.z, 10, e.stone ? 'rubble' : 'splinter', 6); if (e.weak) burst(e.x, e.y, e.z, 12, 'ember', 5);
       if (e.first) state.cause = { x: e.x, y: e.y, z: e.z, size: e.size, q: e.q, t: 0, weak: e.weak };
     } else if (e.type === 'kill') { sfx.kill(); burst(e.x, e.y, e.z, 10, 'smoke', 3); }
     else if (e.type === 'march') sfx.step();
@@ -359,6 +363,24 @@ function drawStoneIcon(x, y, r, on) {
   pts.forEach(([a, b], i) => i ? ctx.lineTo(x + a * r, y + b * r) : ctx.moveTo(x + a * r, y + b * r)); ctx.closePath();
   ctx.fillStyle = on ? C.stone : '#3a4252'; ctx.fill(); ctx.strokeStyle = on ? C.forge : C.ink; ctx.lineWidth = 2.5; ctx.stroke();
 }
+/** The three control steps as picture cards: drag sideways, pull down, let go. active: which one to light (-1 none). */
+function drawSteps(cx, cy, scale, active) {
+  const cards = [['방향', '좌우로 밀기'], ['세기', '아래로 당기기'], ['발사', '손 떼기']], cw = 150 * scale, ch = 120 * scale, gap = 18 * scale;
+  cards.forEach(([big, small], i) => {
+    const x = cx + (i - 1) * (cw + gap) - cw / 2, y = cy - ch / 2, on = active === i;
+    ctx.fillStyle = on ? 'rgba(255,138,42,0.28)' : 'rgba(12,15,22,0.72)'; ctx.fillRect(x, y, cw, ch);
+    ctx.strokeStyle = on ? C.forgeHot : '#56607a'; ctx.lineWidth = on ? 3 : 2; ctx.strokeRect(x, y, cw, ch);
+    const ix = x + cw / 2, iy = y + ch * 0.36, r = 22 * scale;
+    ctx.strokeStyle = on ? C.forgeHot : C.text; ctx.fillStyle = ctx.strokeStyle; ctx.lineWidth = 4 * scale; ctx.lineCap = 'round';
+    const head = (hx, hy, dx, dy) => { ctx.beginPath(); ctx.moveTo(hx, hy); ctx.lineTo(hx - dx * 9 * scale - dy * 7 * scale, hy - dy * 9 * scale + dx * 7 * scale); ctx.moveTo(hx, hy); ctx.lineTo(hx - dx * 9 * scale + dy * 7 * scale, hy - dy * 9 * scale - dx * 7 * scale); ctx.stroke(); };
+    if (i === 0) { ctx.beginPath(); ctx.moveTo(ix - r * 1.4, iy); ctx.lineTo(ix + r * 1.4, iy); ctx.stroke(); head(ix - r * 1.4, iy, -1, 0); head(ix + r * 1.4, iy, 1, 0); }
+    if (i === 1) { ctx.beginPath(); ctx.moveTo(ix, iy - r); ctx.lineTo(ix, iy + r); ctx.stroke(); head(ix, iy + r, 0, 1); }
+    if (i === 2) { ctx.beginPath(); ctx.arc(ix, iy + r * 0.2, r * 0.45, 0, Math.PI * 2); ctx.fill(); for (let k = 0; k < 6; k++) { const a = k * Math.PI / 3; ctx.beginPath(); ctx.moveTo(ix + Math.cos(a) * r * 0.75, iy + r * 0.2 + Math.sin(a) * r * 0.75); ctx.lineTo(ix + Math.cos(a) * r * 1.15, iy + r * 0.2 + Math.sin(a) * r * 1.15); ctx.stroke(); } }
+    ctx.lineCap = 'butt';
+    text(`${i + 1}. ${big}`, ix, y + ch * 0.7, 22 * scale, on ? C.forgeHot : C.text, 'center', '800');
+    text(small, ix, y + ch * 0.88, 16 * scale, on ? C.white : C.dim, 'center', '600');
+  });
+}
 function project(x, y, z) { const v = new THREE.Vector3(x, y, z).project(cam); return [(v.x + 1) / 2 * W, (1 - v.y) / 2 * H, v.z]; }
 function drawHud() {
   const w = state.w, L = LEVELS[state.level];
@@ -387,14 +409,26 @@ function drawHud() {
     ctx.fillStyle = 'rgba(16,12,10,0.8)'; ctx.fillRect(mx - 14, my - mh - 10, 28, mh + 20);
     ctx.fillStyle = C.forge; ctx.fillRect(mx - 8, my - mh * state.pull, 16, mh * state.pull);
     ctx.strokeStyle = C.ink; ctx.lineWidth = 2; ctx.strokeRect(mx - 8, my - mh, 16, mh);
-    text('세기', mx, my + 26, 16, C.dim);
+    text(`세기 ${Math.round(state.pull * 100)}%`, mx + 8, my + 26, 16, C.dim);
     if (pointer.down) { // the drag itself
       ctx.strokeStyle = C.forgeHot; ctx.lineWidth = 3; ctx.setLineDash([8, 6]); ctx.beginPath(); ctx.moveTo(pointer.sx, pointer.sy); ctx.lineTo(pointer.x, pointer.y); ctx.stroke(); ctx.setLineDash([]);
       ctx.fillStyle = C.forge; ctx.beginPath(); ctx.arc(pointer.x, pointer.y, 10, 0, Math.PI * 2); ctx.fill();
     }
-    if (!state.firstDone) { const a = 0.6 + 0.4 * Math.sin(state.t * 3); ctx.globalAlpha = a; textOutlined('좌우로 끌어 방향, 아래로 당겨 세기, 놓으면 발사', W / 2, 640, 28, C.white); ctx.globalAlpha = 1; text('주황색 균열이 약점이에요', W / 2, 680, 20, C.forgeHot, 'center', '600'); }
-    else if (state.level >= 1 && state.used === 0) text('보라 화살표: 쏠 때마다 괴물이 다가와요 (보라 선에 닿으면 실패)', W / 2, 680, 20, '#d7b6e6', 'center', '600');
-    else text(`방향 ${state.yaw > 0 ? '오른쪽 ' : state.yaw < 0 ? '왼쪽 ' : ''}${Math.abs(Math.round(state.yaw))}° · 세기 ${Math.round(state.pull * 100)}%`, W / 2, 680, 20, C.dim, 'center', '600');
+    // the step guide, bottom centre: lights the step the hand is on
+    const step = !pointer.down ? -1 : state.pull < 0.08 ? 0 : 2;
+    drawSteps(W - 185, 650, 0.62, step);
+    if (!pointer.down) {
+      const a = 0.6 + 0.4 * Math.sin(state.t * 3); ctx.globalAlpha = a;
+      textOutlined(state.firstDone ? '화면을 누른 채로 끌어서 조준' : '화면 아무 데나 누른 채로 끌어 보세요', W / 2, 600, 24, C.white); ctx.globalAlpha = 1;
+    } else { // live readout beside the finger
+      const lx = W / 2, ly = 600;
+      const dir = Math.round(state.yaw) === 0 ? '정면' : `${state.yaw < 0 ? '왼쪽' : '오른쪽'} ${Math.abs(Math.round(state.yaw))}°`;
+      textOutlined(`방향 ${dir} · 세기 ${Math.round(state.pull * 100)}%`, lx, ly, 22, C.white);
+      if (state.pull >= 0.08) textOutlined('손을 떼면 발사!', lx, ly + 28, 22, C.forgeHot);
+      else text('아래로 당기면 세기가 올라가요', lx, ly + 28, 18, C.forgeHot, 'center', '700');
+    }
+    const tip = LEVEL_TIPS[state.level];
+    if (tip && state.used === 0) text(tip, W / 2, 84, 20, C.forgeHot, 'center', '700');
   }
   if (state.overlay) drawOverlay();
 }
@@ -421,7 +455,7 @@ const scenes = {
       if (!state.figs) {
         state.figs = true; clearMeshes(); for (const p of state.parts3) scene3.remove(p.m);
         const items = [
-          { size: [0.4, 2.2, 0.4], weak: true, kind: 'wood', x: -3 }, { size: [0.4, 2.2, 0.4], kind: 'wood', x: -1.8 },
+          { size: [0.4, 2.2, 0.4], weak: true, kind: 'wood', x: -3 }, { size: [0.4, 2.2, 0.4], kind: 'wood', x: -1.8 }, { size: [0.8, 0.8, 0.8], stone: true, kind: 'wood', x: -4.4 },
           { size: [0.6, 0.8, 0.5], mon: 'grunt', kind: 'mon', x: 0 }, { size: [1.0, 1.2, 0.8], mon: 'brute', kind: 'mon', x: 1.6 },
         ];
         for (const it of items) { const m = it.kind === 'wood' ? makeWood(it) : makeMonster(it); m.position.set(it.x, it.size[1] / 2, -8); m.rotation.y = 0.35; scene3.add(m); meshes.set({ dead: false, figure: true }, m); }
@@ -432,7 +466,7 @@ const scenes = {
       renderer.render(scene3, cam);
       ctx.clearRect(0, 0, W, H);
       text('등장하는 것들', W / 2, 50, 34, C.text);
-      [['투석기', -6.2, -9], ['약점 기둥', -3, -8], ['나무 기둥', -1.8, -8], ['고블린', 0, -8], ['오우거', 1.6, -8], ['돌', 3.4, -8]].forEach(([n, x, z]) => { const [px, py] = project(x, -0.2, z); text(n, px, py + 14, 20, C.text); });
+      [['투석기', -6.2, -9], ['돌 블록', -4.4, -8], ['약점 기둥', -3, -8], ['나무 기둥', -1.8, -8], ['고블린', 0, -8], ['오우거', 1.6, -8], ['돌', 3.4, -8]].forEach(([n, x, z]) => { const [px, py] = project(x, -0.2, z); text(n, px, py + 14, 20, C.text); });
     },
   },
   title: {
@@ -442,10 +476,11 @@ const scenes = {
       syncMeshes(); renderer.render(scene3, cam);
       ctx.clearRect(0, 0, W, H);
       ctx.fillStyle = 'rgba(10,13,20,0.35)'; ctx.fillRect(0, 0, W, H);
-      textOutlined('투석 대장간', W / 2, 150, 76, C.forge);
-      text('일인칭: 당겨서, 날려서, 무너뜨려라', W / 2, 225, 30, C.text, 'center', '600');
-      text('돌을 따라 날아가 약점이 부러지는 순간을 코앞에서', W / 2, 268, 22, C.forgeHot, 'center', '600');
-      CONTROLS.forEach((c, i) => text(c, W / 2, 520 + i * 34, 20, C.dim, 'center', '500'));
+      textOutlined('투석 대장간', W / 2, 130, 76, C.forge);
+      text('일인칭: 당겨서, 날려서, 무너뜨려라', W / 2, 200, 30, C.text, 'center', '600');
+      drawSteps(W / 2, 395, 1, Math.floor(state.t / 1.2) % 3);
+      text(LEGEND, W / 2, 492, 18, C.text, 'center', '600');
+      text('키보드: ← → 방향 · ↑ ↓ 세기 · Space 발사 · R 다시 · M 소리', W / 2, 590, 18, C.dim, 'center', '500');
       const blink = 0.6 + 0.4 * Math.sin(state.t * 4); ctx.globalAlpha = blink; textOutlined('탭하거나 Enter로 시작', W / 2, 660, 30, C.white); ctx.globalAlpha = 1;
     },
   },
@@ -534,6 +569,7 @@ function timer() { if (document.visibilityState === 'visible' && clock.now() - l
 window.game = {
   get scene() { return scene; },
   get state() { return state; },
+  goto(i) { newFortress(i); },
   press(code) { hit.add(code); },
   hold(code, on) { on ? down.add(code) : down.delete(code); },
   get events() { return events; },

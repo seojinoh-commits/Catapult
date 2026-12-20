@@ -27,7 +27,7 @@ function World3(level, T) {
   const ground = new CANNON.Body({ mass: 0, shape: new CANNON.Plane() });
   ground.quaternion.setFromEuler(-Math.PI / 2, 0, 0); ground.kind = 'ground'; w.addBody(ground);
   this.bodies = [];
-  for (const b of level.blocks) this.add(this.box(b.x, b.y, b.z, b.w, b.h, b.d, 1, 'wood', { weak: !!b.weak }));
+  for (const b of level.blocks) this.add(this.box(b.x, b.y, b.z, b.w, b.h, b.d, b.stone ? T.stoneBlockDensity : 1, 'wood', { weak: !!b.weak, stone: !!b.stone }));
   for (const m of level.monsters) {
     const k = MON[m.kind];
     this.add(this.box(m.x, (m.y || 0) + k.h / 2, m.z, k.w, k.h, k.d, k.density, 'mon', { mon: m.kind }));
@@ -95,8 +95,8 @@ World3.prototype.tick = function () {
     this.world.step(STEP); // contacts are measured in onCollide, before the solver changes the speeds
     for (const b of this.bodies.slice()) {
       const out = b.position.y < -3;
-      if (b.kind === 'wood' && (b.hitImp > (b.weak ? T.weakStrength : T.woodStrength) || out)) {
-        this.events.push({ type: 'break', x: b.position.x, y: b.position.y, z: b.position.z, size: b.size, q: b.quaternion.clone(), weak: b.weak, first: !this.firstBreak });
+      if (b.kind === 'wood' && (b.hitImp > (b.weak ? T.weakStrength : b.stone ? T.stoneStrength : T.woodStrength) || out)) {
+        this.events.push({ type: 'break', x: b.position.x, y: b.position.y, z: b.position.z, size: b.size, q: b.quaternion.clone(), weak: b.weak, stone: b.stone, first: !this.firstBreak });
         this.firstBreak = true; this.remove(b);
       } else if (b.kind === 'mon' && (b.hitImp > T.monsterHp * MON[b.mon].hp || out)) {
         this.events.push({ type: 'kill', x: b.position.x, y: b.position.y, z: b.position.z, mon: b.mon });

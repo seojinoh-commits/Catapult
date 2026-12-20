@@ -26,6 +26,8 @@ window.CONFIG = {
   previewTime: { value: 0.7, min: 0.1, max: 2, step: 0.05 },     // s of flight the dotted line shows
   // --- wood and monsters ---
   woodStrength: { value: 6, min: 1, max: 30, step: 0.5 },        // impulse that snaps a plank
+  stoneStrength: { value: 30, min: 5, max: 80, step: 1 },       // impulse that cracks a stone block (heavy, falls hard)
+  stoneBlockDensity: { value: 2.5, min: 1, max: 6, step: 0.1 }, // stone block mass per m³ (wood is 1)
   weakStrength: { value: 1.2, min: 0.2, max: 10, step: 0.1 },    // impulse that snaps the glowing weak point
   breakMinSpeed: { value: 1.5, min: 0, max: 6, step: 0.1 },      // m/s: slower bodies never break or kill
   monsterHp: { value: 0.5, min: 0.05, max: 5, step: 0.05 },      // impulse that kills a grunt (a brute takes 2.5×)
