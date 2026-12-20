@@ -1,0 +1,617 @@
+<!doctype html>
+<!-- PROTOTYPE - NOT FOR PRODUCTION -->
+<!-- Question: 투석기 뒤 위에서 비스듬히 보며 궤적 끝(떨어질 곳)을 노리면, 옆모습이 아니어도 노리는 손맛이 사는가? -->
+<!-- Date: 2026-12-20 -->
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>Catapult Forge — D first person</title>
+<meta name="claude:search" content="투석 대장간 비스듬히 (Catapult Forge, oblique view): a landscape 3D browser game seen from behind and above a catapult, with the whole arc and a landing mark shown, drag sideways to turn and drag down to pull, release to throw a stone at a distant wooden monster fortress, and the camera flies with the stone into the impact in slow motion while the glowing weak point snaps and the fortress collapses on purple goblins and ogres. Turn based: every shot lets grounded monsters march toward you. Cold slate-blue world with forge-orange highlights and gothic ruins.">
+<style>
+  html, body { margin: 0; height: 100%; background: #0d1118; overflow: hidden; }
+  body { font-variant-numeric: tabular-nums; -webkit-user-select: none; user-select: none; }
+  #wrap { position: relative; margin: 0 auto; touch-action: none; }
+  #wrap canvas { position: absolute; left: 0; top: 0; display: block; touch-action: none; }
+  #turn { display: none; position: fixed; left: 0; right: 0; bottom: 18px; text-align: center; color: #ffd27a; font: 700 18px sans-serif; }
+  @media (orientation: portrait) and (max-width: 900px) { #turn { display: block; } }
+</style>
+</head>
+<body>
+<div id="wrap"><canvas id="gl"></canvas><canvas id="game"></canvas></div>
+<div id="turn">휴대폰을 가로로 돌려 주세요</div>
+<script src="vendor/lib3d.js"></script>
+<script src="config.js"></script>
+<script src="world.js"></script>
+<script src="levels.js"></script>
+<script>
+'use strict';
+// ---- Built to be checked ----------------------------------------------------------------
+const params = new URLSearchParams(location.search);
+const tune = new Proxy({}, { get: (_, k) => CONFIG[k].value }); // live: tune.speed is CONFIG.speed.value
+const STEP = 1 / 60;            // simulation step in seconds; motion is per second, never per frame
+const W = 1280, H = 720;        // logical size: landscape
+const FONT = '"Noto Sans KR","Apple SD Gothic Neo","Malgun Gothic","WenQuanYi Zen Hei",sans-serif';
+const TITLE = 'Catapult Forge FP';
+const LEVEL_TIPS = ['주황색으로 빛나는 균열이 약점: 거기를 맞히면 와르르', '보라 화살표가 뜬 괴물은 쏠 때마다 다가와요. 보라 선을 넘으면 실패', '오우거(큰 괴물)는 더 세게 맞아야 쓰러져요', '회색 돌은 거의 안 깨져요. 위에서 떨어뜨려 깔아뭉개세요', '첫 기둥을 넘어뜨리면 뒤로 도미노처럼 쓰러져요', '높은 곳은 세게, 멀리 흩어진 괴물은 하나씩', '돌 성벽 너머는 높이 띄워 넘기세요', '지금까지 배운 걸 다 써야 해요'];
+const LEGEND = '주황 균열 = 약점  ·  회색 = 돌(단단함)  ·  보라 화살표 = 다가오는 괴물  ·  보라 선 = 넘으면 실패';
+const clock = window.GAME_CLOCK || { now: () => performance.now() / 1000 };
+const CHEAP = params.get('render') === 'cheap';
+let seed;
+function rng() { // mulberry32; every random call reads this, never Math.random
+  seed = (seed + 0x6D2B79F5) | 0;
+  let t = Math.imul(seed ^ (seed >>> 15), seed | 1);
+  t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+  return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+}
+const events = [];
+function tuneValues() { const o = {}; for (const k in CONFIG) o[k] = typeof CONFIG[k] === 'object' ? CONFIG[k].value : CONFIG[k]; return o; }
+
+// ---- Screen: a WebGL canvas for the world, a 2D canvas on top for words ------------------------
+const wrap = document.getElementById('wrap'), glc = document.getElementById('gl');
+const canvas = document.getElementById('game'), ctx = canvas.getContext('2d');
+const renderer = new THREE.WebGLRenderer({ canvas: glc, antialias: !CHEAP });
+let viewScale = 1;
+function fit() {
+  const k = Math.min(innerWidth / W, innerHeight / H), r = k * (devicePixelRatio || 1);
+  viewScale = r;
+  wrap.style.width = Math.round(W * k) + 'px'; wrap.style.height = Math.round(H * k) + 'px';
+  wrap.style.top = Math.max(0, Math.floor((innerHeight - H * k) / 2)) + 'px';
+  for (const c of [canvas, glc]) { c.style.width = Math.round(W * k) + 'px'; c.style.height = Math.round(H * k) + 'px'; }
+  canvas.width = Math.round(W * r); canvas.height = Math.round(H * r); ctx.setTransform(r, 0, 0, r, 0, 0);
+  renderer.setPixelRatio(CHEAP ? 1 : Math.min(2, devicePixelRatio || 1)); renderer.setSize(Math.round(W * k), Math.round(H * k), false);
+}
+addEventListener('resize', fit); fit();
+function text(s, x, y, size, c, align = 'center', weight = '700') {
+  ctx.fillStyle = c; ctx.font = `${weight} ${size}px ${FONT}`; ctx.textAlign = align; ctx.textBaseline = 'middle'; ctx.fillText(s, x, y);
+}
+function textOutlined(s, x, y, size, c, align = 'center') {
+  ctx.font = `800 ${size}px ${FONT}`; ctx.textAlign = align; ctx.textBaseline = 'middle';
+  ctx.lineJoin = 'round'; ctx.lineWidth = Math.max(4, size / 6); ctx.strokeStyle = '#0c0f16';
+  ctx.strokeText(s, x, y); ctx.fillStyle = c; ctx.fillText(s, x, y);
+}
+
+// ---- Palette: Forge-Lit Siege. Cold world; only the player's acts glow forge orange -----
+const C = {
+  ink: '#10131b', skyTop: '#1f2b3f', skyLow: '#4a5d75', ruin: '#2e3d52', ruinFar: '#3a4b62',
+  moss: '#4a5a43', mossDark: '#33402f', bone: '#c9c1ab', stone: '#9d9b93',
+  wood: '#7b6a57', woodDark: '#5a4b3d', woodLight: '#93806a',
+  forge: '#ff8a2a', forgeHot: '#ffd27a', white: '#fff6e0',
+  mon: '#6a3f7c', monDark: '#45274f', monEye: '#d8ff6a', violet: '#a35cc4', text: '#e9e4d8', dim: '#9aa3b2',
+};
+
+// ---- Input -------------------------------------------------------------------------------
+const down = new Set(), hit = new Set();
+const pressed = code => hit.has(code);
+addEventListener('keydown', e => { startAudio(); if (!e.repeat) { down.add(e.code); hit.add(e.code); } if (e.code === 'Space' || e.code.startsWith('Arrow')) e.preventDefault(); });
+addEventListener('keyup', e => down.delete(e.code));
+addEventListener('blur', () => down.clear());
+const pointer = { down: false, sx: 0, sy: 0, x: 0, y: 0, released: false };
+function toLogical(e) { const r = canvas.getBoundingClientRect(); return [(e.clientX - r.left) / r.width * W, (e.clientY - r.top) / r.height * H]; }
+canvas.addEventListener('pointerdown', e => { startAudio(); canvas.setPointerCapture(e.pointerId); const [x, y] = toLogical(e); pointer.down = true; pointer.sx = pointer.x = x; pointer.sy = pointer.y = y; pointer.yaw0 = state && state.yaw; });
+canvas.addEventListener('pointermove', e => { if (!pointer.down) return; const [x, y] = toLogical(e); pointer.x = x; pointer.y = y; });
+canvas.addEventListener('pointerup', e => { if (!pointer.down) return; const [x, y] = toLogical(e); pointer.x = x; pointer.y = y; pointer.down = false; pointer.released = true; });
+
+// ---- Audio -------------------------------------------------------------------------------
+let audio = null, muted = false, noiseBuf = null;
+function startAudio() {
+  if (audio) return;
+  try {
+    const ac = new (window.AudioContext || window.webkitAudioContext)(), out = ac.createGain();
+    out.gain.value = muted ? 0 : tune.volume; out.connect(ac.destination); audio = { ac, out };
+    noiseBuf = ac.createBuffer(1, ac.sampleRate, ac.sampleRate); const d = noiseBuf.getChannelData(0);
+    let s = 7; for (let i = 0; i < d.length; i++) { s = (s * 16807) % 2147483647; d[i] = s / 1073741823.5 - 1; }
+  } catch (e) { audio = null; }
+}
+function setMuted(m) { muted = m; if (audio) audio.out.gain.value = m ? 0 : tune.volume; }
+function tone(freq, dur, type = 'square', vol = 0.3, slideTo = 0) {
+  if (!audio) return; const { ac, out } = audio, o = ac.createOscillator(), g = ac.createGain(), t = ac.currentTime;
+  o.type = type; o.frequency.setValueAtTime(freq, t); if (slideTo) o.frequency.exponentialRampToValueAtTime(slideTo, t + dur);
+  g.gain.setValueAtTime(vol, t); g.gain.exponentialRampToValueAtTime(0.001, t + dur); o.connect(g); g.connect(out); o.start(t); o.stop(t + dur);
+}
+function noise(dur, filter, freq, vol, freqTo = 0) {
+  if (!audio) return; const { ac, out } = audio, n = ac.createBufferSource(), f = ac.createBiquadFilter(), g = ac.createGain(), t = ac.currentTime;
+  n.buffer = noiseBuf; f.type = filter; f.frequency.setValueAtTime(freq, t); if (freqTo) f.frequency.exponentialRampToValueAtTime(freqTo, t + dur);
+  g.gain.setValueAtTime(vol, t); g.gain.exponentialRampToValueAtTime(0.001, t + dur); n.connect(f); f.connect(g); g.connect(out); n.start(t); n.stop(t + dur);
+}
+const sfx = {
+  creak() { tone(140, 0.12, 'triangle', 0.08, 120); },
+  tick(p) { tone(110 + p * 260, 0.07, 'triangle', 0.1 + p * 0.1, 90 + p * 200); noise(0.05, 'bandpass', 600 + p * 900, 0.08); },
+  launch() { noise(0.35, 'bandpass', 500, 0.5, 2400); tone(90, 0.18, 'triangle', 0.35, 50); },
+  whoosh() { noise(0.6, 'bandpass', 900, 0.12, 300); },
+  thud(p) { const v = Math.min(0.6, 0.15 + p * 0.05); noise(0.18, 'lowpass', 900, v); tone(130, 0.14, 'triangle', v * 0.7, 70); },
+  crack() { noise(0.12, 'highpass', 1800, 0.45); tone(260, 0.1, 'square', 0.12, 90); noise(0.3, 'lowpass', 500, 0.3); },
+  kill() { tone(420, 0.3, 'sawtooth', 0.16, 110); noise(0.2, 'bandpass', 700, 0.2); },
+  step() { tone(70, 0.12, 'sine', 0.35, 45); },
+  win() { [392, 494, 587, 784].forEach((f, i) => setTimeout(() => tone(f, 0.25, 'triangle', 0.22), i * 90)); },
+  lose() { [330, 262, 196].forEach((f, i) => setTimeout(() => tone(f, 0.35, 'sawtooth', 0.14), i * 140)); },
+};
+
+// ---- 3D scene: built once ----------------------------------------------------------------------
+const scene3 = new THREE.Scene();
+scene3.background = new THREE.Color(C.skyLow);
+scene3.fog = new THREE.Fog(C.skyLow, 40, 120);
+const cam = new THREE.PerspectiveCamera(42, W / H, 0.1, 400);
+scene3.add(new THREE.HemisphereLight(0xb8c8e0, 0x33402f, 1.3));
+const sun = new THREE.DirectionalLight(0xdfe6f2, 1.6); sun.position.set(-20, 30, 10); scene3.add(sun);
+const forgeLight = new THREE.PointLight(0xff8a2a, 0, 14); scene3.add(forgeLight); // the impact's glow
+const mat = {
+  moss: new THREE.MeshLambertMaterial({ color: C.moss }),
+  wood: new THREE.MeshLambertMaterial({ color: C.wood }),
+  woodDark: new THREE.MeshLambertMaterial({ color: C.woodDark }),
+  rock: new THREE.MeshLambertMaterial({ color: '#7d828a' }),
+  rockDark: new THREE.MeshLambertMaterial({ color: '#5c6068' }),
+  weak: new THREE.MeshLambertMaterial({ color: C.wood, emissive: 0xff6a10, emissiveIntensity: 0.55 }),
+  crack: new THREE.MeshBasicMaterial({ color: C.forge }),
+  mon: new THREE.MeshLambertMaterial({ color: C.mon }),
+  monDark: new THREE.MeshLambertMaterial({ color: C.monDark }),
+  eye: new THREE.MeshBasicMaterial({ color: C.monEye }),
+  bone: new THREE.MeshLambertMaterial({ color: C.bone }),
+  stone: new THREE.MeshLambertMaterial({ color: C.stone, emissive: 0xff8a2a, emissiveIntensity: 0.25 }),
+  ruin: new THREE.MeshLambertMaterial({ color: C.ruinFar }),
+  iron: new THREE.MeshLambertMaterial({ color: '#58554e' }),
+  armGlow: new THREE.MeshLambertMaterial({ color: C.woodLight, emissive: 0xff8a2a, emissiveIntensity: 0.35 }),
+  dot: new THREE.MeshBasicMaterial({ color: C.forgeHot }),
+  danger: new THREE.MeshBasicMaterial({ color: C.violet, transparent: true, opacity: 0.55 }),
+  ember: new THREE.MeshBasicMaterial({ color: C.forgeHot }),
+  splinter: new THREE.MeshLambertMaterial({ color: C.woodLight }),
+  rubble: new THREE.MeshLambertMaterial({ color: '#7d828a' }),
+  smoke: new THREE.MeshBasicMaterial({ color: C.violet, transparent: true, opacity: 0.5 }),
+};
+const ground = new THREE.Mesh(new THREE.PlaneGeometry(400, 400), mat.moss); ground.rotation.x = -Math.PI / 2; scene3.add(ground);
+{ // bone-coloured stones in the grass, cold ruins far behind the fortress (the gothic motif)
+  const g = new THREE.DodecahedronGeometry(0.25);
+  let s = 11; const r = () => { s = (s * 16807) % 2147483647; return s / 2147483647; };
+  for (let i = 0; i < 90; i++) { const m = new THREE.Mesh(g, mat.bone); m.position.set((r() - 0.5) * 60, 0.05, -r() * 70 + 6); m.scale.set(1 + r(), 0.4, 1 + r()); scene3.add(m); }
+  const ruin = (x, z, s2) => {
+    const grp = new THREE.Group();
+    const wall = new THREE.Mesh(new THREE.BoxGeometry(14, 9, 1), mat.ruin); wall.position.y = 4.5; grp.add(wall);
+    const tower = new THREE.Mesh(new THREE.BoxGeometry(3, 15, 3), mat.ruin); tower.position.set(-7, 7.5, 0); grp.add(tower);
+    const spire = new THREE.Mesh(new THREE.ConeGeometry(2.2, 5, 4), mat.ruin); spire.position.set(-7, 17.5, 0); spire.rotation.y = Math.PI / 4; grp.add(spire);
+    const dark = new THREE.MeshBasicMaterial({ color: '#1c2636' });
+    for (let k = 0; k < 4; k++) { // pointed arch windows
+      const w = new THREE.Mesh(new THREE.PlaneGeometry(1.4, 4), dark); w.position.set(-3 + k * 3, 4, 0.51); grp.add(w);
+      const tip = new THREE.Mesh(new THREE.CircleGeometry(0.7, 3), dark); tip.position.set(-3 + k * 3, 6.2, 0.51); tip.rotation.z = Math.PI / 2; grp.add(tip);
+    }
+    const rose = new THREE.Mesh(new THREE.CircleGeometry(1.2, 16), dark); rose.position.set(-7, 11, 1.51); grp.add(rose);
+    grp.position.set(x, 0, z); grp.scale.setScalar(s2); scene3.add(grp);
+  };
+  ruin(-14, -70, 1.4); ruin(22, -85, 1.1);
+}
+// the danger line: where a monster reaches the catapult
+const dangerLine = new THREE.Mesh(new THREE.BoxGeometry(14, 0.05, 0.25), mat.danger); scene3.add(dangerLine);
+// the catapult in front of the camera
+const catapult = new THREE.Group();
+{
+  const base = new THREE.Mesh(new THREE.BoxGeometry(1.6, 0.3, 2.4), mat.woodDark); base.position.set(0, 0.35, 0.4); catapult.add(base);
+  for (const sx of [-0.7, 0.7]) for (const sz of [-0.5, 1.3]) { const wh = new THREE.Mesh(new THREE.CylinderGeometry(0.32, 0.32, 0.15, 12), mat.woodDark); wh.rotation.z = Math.PI / 2; wh.position.set(sx * 1.15, 0.32, sz); catapult.add(wh); }
+  for (const sx of [-0.6, 0.6]) { const post = new THREE.Mesh(new THREE.BoxGeometry(0.16, 1.5, 0.16), mat.wood); post.position.set(sx, 1.2, 0.2); catapult.add(post); }
+  const axle = new THREE.Mesh(new THREE.CylinderGeometry(0.08, 0.08, 1.4, 8), mat.crack); axle.rotation.z = Math.PI / 2; axle.position.set(0, 1.85, 0.2); catapult.add(axle);
+}
+const arm = new THREE.Group(); arm.position.set(0, 1.85, 0.2); catapult.add(arm);
+{
+  const beam = new THREE.Mesh(new THREE.BoxGeometry(0.12, 0.12, 3.0), mat.armGlow); beam.position.z = 0.9; arm.add(beam);
+  const cup = new THREE.Mesh(new THREE.CylinderGeometry(0.42, 0.25, 0.25, 12), mat.woodDark); cup.position.set(0, 0.1, 2.3); arm.add(cup);
+  const weight = new THREE.Mesh(new THREE.BoxGeometry(0.7, 0.6, 0.6), mat.iron); weight.position.set(0, -0.2, -0.7); arm.add(weight);
+}
+catapult.scale.setScalar(0.75); scene3.add(catapult);
+const cupStone = new THREE.Mesh(new THREE.IcosahedronGeometry(1, 1), mat.stone); arm.add(cupStone); cupStone.position.set(0, 0.35, 2.3);
+const dots = []; for (let i = 0; i < 40; i++) { const d = new THREE.Mesh(new THREE.SphereGeometry(0.11, 6, 6), mat.dot); scene3.add(d); dots.push(d); }
+const landMark = new THREE.Mesh(new THREE.RingGeometry(0.45, 0.7, 24), new THREE.MeshBasicMaterial({ color: C.forgeHot, side: THREE.DoubleSide, transparent: true, opacity: 0.9, depthTest: false }));
+landMark.renderOrder = 5; scene3.add(landMark);
+/** Where the throw goes: the arc point by point until it meets a block, a monster or the ground. */
+function arcUntilHit(yaw, pull) {
+  const pts = state.w.preview(yaw, pull, tune.previewTime, 160), out = [], r = tune.stoneR;
+  for (const p of pts) {
+    if (p[1] <= r) { out.push([p[0], 0.02, p[2]]); return { pts: out, hit: null, at: out[out.length - 1] }; }
+    for (const b of state.w.bodies) {
+      const [w, h, d] = b.size, q = b.position;
+      if (Math.abs(p[0] - q.x) < w / 2 + r && Math.abs(p[1] - q.y) < h / 2 + r && Math.abs(p[2] - q.z) < d / 2 + r) { out.push(p); return { pts: out, hit: b, at: p }; }
+    }
+    out.push(p);
+  }
+  return { pts: out, hit: null, at: out[out.length - 1] };
+}
+
+// ---- Figures for bodies --------------------------------------------------------------------
+function makeWood(b) {
+  const [w, h, d] = b.size, g = new THREE.Group();
+  const m = new THREE.Mesh(new THREE.BoxGeometry(w, h, d), b.weak ? mat.weak : b.stone ? mat.rock : mat.wood); g.add(m);
+  const edges = new THREE.LineSegments(new THREE.EdgesGeometry(m.geometry), new THREE.LineBasicMaterial({ color: C.ink })); g.add(edges);
+  // plank seams along the long side
+  const long = Math.max(w, h, d), n = Math.max(1, Math.floor(Math.min(w, h, d) / 0.18));
+  for (let i = 1; i <= Math.min(n, 3); i++) {
+    const s = new THREE.Mesh(new THREE.BoxGeometry(w === long ? w * 0.96 : 0.02, h === long ? h * 0.96 : 0.02, 0.02), b.stone ? mat.rockDark : mat.woodDark);
+    s.position.set(w === long ? 0 : -w / 2 + w * i / (n + 1), h === long ? 0 : -h / 2 + h * i / (n + 1), d / 2 + 0.011); g.add(s);
+  }
+  if (b.weak) { // the weak point: a glowing forge crack on the faces the catapult sees
+    for (const sz of [d / 2 + 0.02, -d / 2 - 0.02]) {
+      const pts = [[-0.08, h * 0.3], [0.06, h * 0.12], [-0.05, -h * 0.05], [0.07, -h * 0.25]];
+      for (let i = 0; i < pts.length - 1; i++) {
+        const [x1, y1] = pts[i], [x2, y2] = pts[i + 1], len = Math.hypot(x2 - x1, y2 - y1);
+        const c = new THREE.Mesh(new THREE.BoxGeometry(0.06, len, 0.02), mat.crack);
+        c.position.set((x1 + x2) / 2, (y1 + y2) / 2, sz); c.rotation.z = Math.atan2(x1 - x2, y2 - y1); g.add(c);
+      }
+    }
+  }
+  return g;
+}
+function makeMonster(b) {
+  const [w, h, d] = b.size, g = new THREE.Group(), brute = b.mon === 'brute';
+  const body = new THREE.Mesh(new THREE.BoxGeometry(w, h * 0.62, d), brute ? mat.monDark : mat.mon); body.position.y = -h * 0.12; g.add(body);
+  const head = new THREE.Mesh(new THREE.BoxGeometry(w * 0.62, h * 0.32, d * 0.8), mat.mon); head.position.y = h * 0.32; g.add(head);
+  for (const s of [-1, 1]) {
+    const horn = new THREE.Mesh(new THREE.ConeGeometry(w * 0.09, h * 0.3, 5), mat.bone); horn.position.set(s * w * 0.27, h * 0.56, 0); horn.rotation.z = -s * 0.5; g.add(horn);
+    const eye = new THREE.Mesh(new THREE.BoxGeometry(w * 0.1, h * 0.05, 0.02), mat.eye); eye.position.set(s * w * 0.13, h * 0.35, d * 0.41); g.add(eye);
+    const armM = new THREE.Mesh(new THREE.BoxGeometry(w * 0.18, h * 0.5, d * 0.4), mat.monDark); armM.position.set(s * w * 0.6, -h * 0.12, 0); g.add(armM);
+  }
+  if (brute) { const club = new THREE.Mesh(new THREE.BoxGeometry(0.2, 0.9, 0.2), mat.woodDark); club.position.set(w * 0.75, 0.1, 0.2); club.rotation.z = -0.5; g.add(club); }
+  return g;
+}
+
+// ---- State --------------------------------------------------------------------------------
+let scene, state;
+const meshes = new Map();
+function clearMeshes() { for (const [, m] of meshes) scene3.remove(m); meshes.clear(); }
+function newFortress(i) {
+  state.level = i; state.w = new CF3.World3(LEVELS[i], tuneValues());
+  state.shotsLeft = tune.shotsPerFortress; state.used = 0; state.overlay = null; state.cam = 'aim'; state.slow = 0; state.camT = 0;
+  state.particles = []; state.cause = null; state.flash = 0; state.firstDone = state.firstDone || false;
+  clearMeshes();
+  for (const b of state.w.bodies) { const m = b.kind === 'wood' ? makeWood(b) : makeMonster(b); scene3.add(m); meshes.set(b, m); }
+  for (const p of state.parts3 || []) scene3.remove(p.m); state.parts3 = [];
+  dangerLine.position.set(0, 0.03, tune.dangerZ);
+  state.home = fortressCenter().clone();
+}
+function reset() {
+  seed = Number(params.get('seed')) || CONFIG.seed;
+  state = { t: 0, yaw: 0, pull: 0.55, stars: [], demo: params.get('demo') === '1', parts3: [] };
+  newFortress(0);
+}
+function fire() {
+  const w = state.w; if (w.phase !== 'aim' || state.overlay || state.pull < 0.08) return;
+  w.fire(state.yaw, state.pull); state.shotsLeft--; state.used++; state.firstDone = true;
+  state.cam = 'follow'; state.camT = 0; state.armSwing = 1; sfx.launch(); setTimeout(() => sfx.whoosh(), 120);
+}
+
+// ---- Camera -------------------------------------------------------------------------------------
+const camPos = new THREE.Vector3(0, 3.4, 5.2), camLook = new THREE.Vector3(0, 0.2, -26);
+const tmpV = new THREE.Vector3(), tmpL = new THREE.Vector3();
+function aimView() { // behind, above and to the left of the catapult: it, the whole arc and the fortress in one frame
+  const c = state.home || new THREE.Vector3(0, 1, -26), zoom = 1 - state.pull * tune.pullZoom;
+  tmpL.set(c.x * 0.5, 1.2, c.z * 0.55);
+  tmpV.set(tune.camSide * zoom, tune.camUp * zoom, tune.camBack * zoom);
+}
+function watchView() { // nearer the fortress, same angle
+  const c = state.home || fortressCenter();
+  tmpL.set(c.x, 1.2, c.z);
+  tmpV.set(c.x + tune.camSide * 0.9, tune.camUp * 0.9, c.z + tune.watchDist);
+}
+function fortressCenter() {
+  const ws = state.w.bodies; if (!ws.length) return new THREE.Vector3(0, 1, -34);
+  const c = new THREE.Vector3(); for (const b of ws) c.add(b.position); return c.divideScalar(ws.length);
+}
+function stepCamera(dt) {
+  const s = state.w.shot;
+  if (state.cam === 'aim') { aimView(); camPos.lerp(tmpV, Math.min(1, dt * 6)); camLook.lerp(tmpL, Math.min(1, dt * 6)); }
+  else if (state.cam === 'follow' && s) { // keep the angle; lean toward the fortress as the stone flies
+    const c = state.home, k = Math.min(1, Math.max(0, -s.position.z / Math.max(1, -c.z))) * 0.6;
+    aimView(); const av = tmpV.clone(), al = tmpL.clone(); watchView();
+    tmpV.lerpVectors(av, tmpV, k); tmpL.lerpVectors(al, tmpL, k);
+    camPos.lerp(tmpV, Math.min(1, dt * 3)); camLook.lerp(tmpL, Math.min(1, dt * 3));
+  } else if (state.cam === 'watch' || (state.cam === 'follow' && !s)) { // stand off the fortress while it falls
+    state.cam = 'watch'; watchView();
+    camPos.lerp(tmpV, Math.min(1, dt * 2.5)); camLook.lerp(tmpL, Math.min(1, dt * 3));
+  } else if (state.cam === 'return') {
+    aimView(); state.camT += dt; const k = Math.min(1, dt * 4 / tune.returnTime);
+    camPos.lerp(tmpV, k); camLook.lerp(tmpL, k);
+    if (state.camT > tune.returnTime) state.cam = 'aim';
+  }
+  cam.position.copy(camPos); cam.lookAt(camLook);
+}
+
+// ---- Events and effects -----------------------------------------------------------------------
+function burst(x, y, z, n, kind, spread) {
+  const geo = kind === 'splinter' ? new THREE.BoxGeometry(0.3, 0.06, 0.06) : kind === 'rubble' ? new THREE.BoxGeometry(0.16, 0.14, 0.16) : kind === 'smoke' ? new THREE.SphereGeometry(0.2, 6, 6) : new THREE.BoxGeometry(0.06, 0.06, 0.06);
+  for (let i = 0; i < n; i++) {
+    const m = new THREE.Mesh(geo, mat[kind]); m.position.set(x, y, z); scene3.add(m);
+    state.parts3.push({ m, v: new THREE.Vector3((rng() - 0.5) * spread, rng() * spread, (rng() - 0.5) * spread), life: 0.8 + rng() * 0.6, kind, spin: rng() * 8 });
+  }
+}
+function handleEvents() {
+  const w = state.w;
+  for (const e of w.events) {
+    events.push(e);
+    if (e.type === 'hit') { state.slow = tune.slowmoTime; state.flash = 1; forgeLight.position.set(e.x, e.y + 0.5, e.z + 0.8); forgeLight.intensity = 30; state.cam = 'hold'; state.holdT = 0; }
+    else if (e.type === 'impact') sfx.thud(e.imp);
+    else if (e.type === 'break') {
+      sfx.crack(); burst(e.x, e.y, e.z, 10, e.stone ? 'rubble' : 'splinter', 6); if (e.weak) burst(e.x, e.y, e.z, 12, 'ember', 5);
+      if (e.first) state.cause = { x: e.x, y: e.y, z: e.z, size: e.size, q: e.q, t: 0, weak: e.weak };
+    } else if (e.type === 'kill') { sfx.kill(); burst(e.x, e.y, e.z, 10, 'smoke', 3); }
+    else if (e.type === 'march') sfx.step();
+    else if (e.type === 'won') {
+      const L = LEVELS[state.level], st = state.used <= L.par ? 3 : state.used <= L.par + 1 ? 2 : 1;
+      state.stars[state.level] = st; state.overlay = { kind: 'won', stars: st, t: 0 }; sfx.win(); state.cam = 'watch';
+    } else if (e.type === 'lost') { state.overlay = { kind: 'lost', why: e.why, t: 0 }; sfx.lose(); }
+    else if (e.type === 'turn') {
+      state.cam = 'return'; state.camT = 0;
+      if (w.phase === 'aim' && state.shotsLeft <= 0) { w.phase = 'lost'; state.overlay = { kind: 'lost', why: 'shots', t: 0 }; sfx.lose(); }
+    }
+  }
+  w.events.length = 0;
+}
+function stepFx(dt) {
+  for (const p of state.parts3) {
+    p.v.y -= 9 * dt; p.m.position.addScaledVector(p.v, dt); p.life -= dt; p.m.rotation.x += p.spin * dt; p.m.rotation.y += p.spin * dt;
+    if (p.m.position.y < 0.03) { p.m.position.y = 0.03; p.v.multiplyScalar(0.5); p.v.y = Math.abs(p.v.y) * 0.3; }
+    if (p.kind === 'smoke') p.m.scale.setScalar(1 + (1.4 - p.life) * 2);
+    if (p.life <= 0) scene3.remove(p.m);
+  }
+  state.parts3 = state.parts3.filter(p => p.life > 0);
+  forgeLight.intensity = Math.max(0, forgeLight.intensity - 40 * dt);
+  state.flash = Math.max(0, state.flash - dt * 4);
+  if (state.cause) { state.cause.t += dt; if (state.cause.t > tune.causeTime) state.cause = null; }
+  state.armSwing = Math.max(0, (state.armSwing || 0) - dt * 1.5);
+}
+function syncMeshes() {
+  for (const [b, m] of meshes) {
+    if (b.dead) { scene3.remove(m); meshes.delete(b); continue; }
+    m.position.set(b.position.x, b.position.y, b.position.z); m.quaternion.set(b.quaternion.x, b.quaternion.y, b.quaternion.z, b.quaternion.w);
+    if (b.kind === 'mon' && b.marchTo != null) m.position.y += Math.abs(Math.sin(state.t * 12)) * 0.08;
+  }
+  // the stone: in the cup while aiming, in the air when thrown
+  const s = state.w.shot, r = tune.stoneR;
+  if (s) { cupStone.visible = false; flying.visible = true; flying.scale.setScalar(r); flying.position.set(s.position.x, s.position.y, s.position.z); flying.quaternion.set(s.quaternion.x, s.quaternion.y, s.quaternion.z, s.quaternion.w); }
+  else { flying.visible = false; cupStone.visible = state.w.phase === 'aim'; cupStone.scale.setScalar(r); }
+  // the catapult turns with the aim; the arm leans back with the pull, swings up when it throws
+  catapult.rotation.y = -state.yaw * Math.PI / 180;
+  const aiming = state.w.phase === 'aim' && !state.overlay;
+  arm.rotation.x = state.armSwing > 0 ? -1.2 * state.armSwing : (aiming ? 0.15 + state.pull * 0.9 + (state.pull > 0.85 ? Math.sin(state.t * 60) * 0.015 : 0) : 0.15);
+  // the dotted line: where the throw begins to go
+  const arc = aiming && state.cam === 'aim' && state.pull >= 0.08 ? arcUntilHit(state.yaw, state.pull) : null;
+  const pts = arc ? arc.pts.filter((_, i) => i % 4 === 3 || i === arc.pts.length - 1) : [];
+  dots.forEach((d, i) => { d.visible = i < pts.length; if (pts[i]) d.position.set(pts[i][0], pts[i][1], pts[i][2]); });
+  state.aimHit = arc ? arc.hit : null;
+  landMark.visible = !!arc;
+  if (arc) { // the mark faces the camera-ish: flat on the ground, upright on a block
+    const a = arc.at; landMark.position.set(a[0], a[1], a[2] + (arc.hit ? 0.05 : 0));
+    landMark.rotation.set(arc.hit ? 0 : -Math.PI / 2, 0, 0); landMark.scale.setScalar(0.8 + 0.15 * Math.sin(state.t * 8));
+    landMark.material.color.set(arc.hit && arc.hit.weak ? C.forge : arc.hit && arc.hit.kind === 'mon' ? C.monEye : C.forgeHot);
+  }
+}
+const flying = new THREE.Mesh(new THREE.IcosahedronGeometry(1, 1), mat.stone); scene3.add(flying);
+
+// ---- Overlay drawing -----------------------------------------------------------------------------
+function drawStar(x, y, r, on) {
+  ctx.beginPath(); for (let i = 0; i < 10; i++) { const a = -Math.PI / 2 + i * Math.PI / 5, rr = i % 2 ? r * 0.45 : r; i ? ctx.lineTo(x + Math.cos(a) * rr, y + Math.sin(a) * rr) : ctx.moveTo(x + Math.cos(a) * rr, y + Math.sin(a) * rr); }
+  ctx.closePath(); ctx.fillStyle = on ? C.forge : '#3a4252'; ctx.fill(); ctx.strokeStyle = C.ink; ctx.lineWidth = 3; ctx.stroke();
+}
+function drawStoneIcon(x, y, r, on) {
+  ctx.beginPath(); const pts = [[-1, -0.55], [-0.6, -1], [0.5, -1], [1, -0.45], [1, 0.6], [0.45, 1], [-0.55, 1], [-1, 0.5]];
+  pts.forEach(([a, b], i) => i ? ctx.lineTo(x + a * r, y + b * r) : ctx.moveTo(x + a * r, y + b * r)); ctx.closePath();
+  ctx.fillStyle = on ? C.stone : '#3a4252'; ctx.fill(); ctx.strokeStyle = on ? C.forge : C.ink; ctx.lineWidth = 2.5; ctx.stroke();
+}
+/** The three control steps as picture cards: drag sideways, pull down, let go. active: which one to light (-1 none). */
+function drawSteps(cx, cy, scale, active) {
+  const cards = [['방향', '좌우로 밀기'], ['세기', '아래로 당기기'], ['발사', '손 떼기']], cw = 150 * scale, ch = 120 * scale, gap = 18 * scale;
+  cards.forEach(([big, small], i) => {
+    const x = cx + (i - 1) * (cw + gap) - cw / 2, y = cy - ch / 2, on = active === i;
+    ctx.fillStyle = on ? 'rgba(255,138,42,0.28)' : 'rgba(12,15,22,0.72)'; ctx.fillRect(x, y, cw, ch);
+    ctx.strokeStyle = on ? C.forgeHot : '#56607a'; ctx.lineWidth = on ? 3 : 2; ctx.strokeRect(x, y, cw, ch);
+    const ix = x + cw / 2, iy = y + ch * 0.36, r = 22 * scale;
+    ctx.strokeStyle = on ? C.forgeHot : C.text; ctx.fillStyle = ctx.strokeStyle; ctx.lineWidth = 4 * scale; ctx.lineCap = 'round';
+    const head = (hx, hy, dx, dy) => { ctx.beginPath(); ctx.moveTo(hx, hy); ctx.lineTo(hx - dx * 9 * scale - dy * 7 * scale, hy - dy * 9 * scale + dx * 7 * scale); ctx.moveTo(hx, hy); ctx.lineTo(hx - dx * 9 * scale + dy * 7 * scale, hy - dy * 9 * scale - dx * 7 * scale); ctx.stroke(); };
+    if (i === 0) { ctx.beginPath(); ctx.moveTo(ix - r * 1.4, iy); ctx.lineTo(ix + r * 1.4, iy); ctx.stroke(); head(ix - r * 1.4, iy, -1, 0); head(ix + r * 1.4, iy, 1, 0); }
+    if (i === 1) { ctx.beginPath(); ctx.moveTo(ix, iy - r); ctx.lineTo(ix, iy + r); ctx.stroke(); head(ix, iy + r, 0, 1); }
+    if (i === 2) { ctx.beginPath(); ctx.arc(ix, iy + r * 0.2, r * 0.45, 0, Math.PI * 2); ctx.fill(); for (let k = 0; k < 6; k++) { const a = k * Math.PI / 3; ctx.beginPath(); ctx.moveTo(ix + Math.cos(a) * r * 0.75, iy + r * 0.2 + Math.sin(a) * r * 0.75); ctx.lineTo(ix + Math.cos(a) * r * 1.15, iy + r * 0.2 + Math.sin(a) * r * 1.15); ctx.stroke(); } }
+    ctx.lineCap = 'butt';
+    text(`${i + 1}. ${big}`, ix, y + ch * 0.7, 22 * scale, on ? C.forgeHot : C.text, 'center', '800');
+    text(small, ix, y + ch * 0.88, 16 * scale, on ? C.white : C.dim, 'center', '600');
+  });
+}
+function project(x, y, z) { const v = new THREE.Vector3(x, y, z).project(cam); return [(v.x + 1) / 2 * W, (1 - v.y) / 2 * H, v.z]; }
+function drawHud() {
+  const w = state.w, L = LEVELS[state.level];
+  ctx.clearRect(0, 0, W, H);
+  if (state.flash > 0) { ctx.fillStyle = `rgba(255,246,224,${state.flash * 0.35})`; ctx.fillRect(0, 0, W, H); }
+  if (state.slow > 0) { ctx.strokeStyle = `rgba(255,138,42,${Math.min(1, state.slow) * 0.6})`; ctx.lineWidth = 10; ctx.strokeRect(5, 5, W - 10, H - 10); }
+  if (state.cause) { // the first piece that broke, marked where it was
+    const c = state.cause, a = Math.max(0, 1 - c.t / tune.causeTime), [px, py, pz] = project(c.x, c.y + c.size[1] / 2 + 0.4, c.z);
+    if (pz < 1) { ctx.globalAlpha = a; textOutlined(c.weak ? '원인: 약점!' : '원인', px, py - 14, 26, C.forgeHot); ctx.strokeStyle = C.forge; ctx.lineWidth = 3; ctx.beginPath(); ctx.moveTo(px, py); ctx.lineTo(px, py + 30); ctx.stroke(); ctx.globalAlpha = 1; }
+  }
+  if (w.phase === 'aim' && !state.overlay && state.cam === 'aim') for (const m of w.monsters()) { // walkers: chevrons over grounded monsters
+    if (Math.abs(m.position.y - m.size[1] / 2) > 0.2) continue;
+    const [px, py, pz] = project(m.position.x, m.position.y + m.size[1] / 2 + 0.5, m.position.z); if (pz >= 1) continue;
+    ctx.save(); ctx.globalAlpha = 0.55 + 0.45 * Math.sin(state.t * 6); ctx.strokeStyle = C.violet; ctx.lineWidth = 3; ctx.lineJoin = 'round';
+    for (let k = 0; k < 2; k++) { ctx.beginPath(); ctx.moveTo(px - 8, py - 6 + k * 9); ctx.lineTo(px, py + 1 + k * 9); ctx.lineTo(px + 8, py - 6 + k * 9); ctx.stroke(); }
+    ctx.restore();
+  }
+  ctx.fillStyle = 'rgba(12,15,22,0.55)'; ctx.fillRect(0, 0, W, 54);
+  text(`요새 ${state.level + 1} / ${LEVELS.length} · ${L.name}`, 20, 27, 24, C.text, 'left', '800');
+  text(`괴물 ${w.monsters().length}`, W / 2, 27, 24, '#d7b6e6', 'center', '800');
+  for (let i = 0; i < tune.shotsPerFortress; i++) drawStoneIcon(W - 30 - i * 32, 27, 11, i < state.shotsLeft);
+  text(`별 3개: ${L.par}발 안에`, W - 20, 70, 18, C.dim, 'right', '600');
+  if (w.phase === 'aim' && !state.overlay && state.cam === 'aim') {
+    // the pull meter
+    const mx = 40, my = 520, mh = 150;
+    ctx.fillStyle = 'rgba(16,12,10,0.8)'; ctx.fillRect(mx - 14, my - mh - 10, 28, mh + 20);
+    ctx.fillStyle = C.forge; ctx.fillRect(mx - 8, my - mh * state.pull, 16, mh * state.pull);
+    ctx.strokeStyle = C.ink; ctx.lineWidth = 2; ctx.strokeRect(mx - 8, my - mh, 16, mh);
+    text(`세기 ${Math.round(state.pull * 100)}%`, mx + 8, my + 26, 16, C.dim);
+    if (pointer.down) { // the drag itself
+      ctx.strokeStyle = C.forgeHot; ctx.lineWidth = 3; ctx.setLineDash([8, 6]); ctx.beginPath(); ctx.moveTo(pointer.sx, pointer.sy); ctx.lineTo(pointer.x, pointer.y); ctx.stroke(); ctx.setLineDash([]);
+      ctx.fillStyle = C.forge; ctx.beginPath(); ctx.arc(pointer.x, pointer.y, 10, 0, Math.PI * 2); ctx.fill();
+    }
+    // the step guide, bottom centre: lights the step the hand is on
+    const step = !pointer.down ? -1 : state.pull < 0.08 ? 0 : 2;
+    drawSteps(W - 185, 650, 0.62, step);
+    if (!pointer.down) {
+      const a = 0.6 + 0.4 * Math.sin(state.t * 3); ctx.globalAlpha = a;
+      textOutlined(state.firstDone ? '화면을 누른 채로 끌어서 조준' : '화면 아무 데나 누른 채로 끌어 보세요', W / 2, 600, 24, C.white); ctx.globalAlpha = 1;
+    } else { // live readout beside the finger
+      const lx = W / 2, ly = 125;
+      const dir = Math.round(state.yaw) === 0 ? '정면' : `${state.yaw < 0 ? '왼쪽' : '오른쪽'} ${Math.abs(Math.round(state.yaw))}°`;
+      textOutlined(`방향 ${dir} · 세기 ${Math.round(state.pull * 100)}%`, lx, ly, 22, C.white);
+      if (state.pull >= 0.08) { const h = state.aimHit, on = !h ? '땅' : h.kind === 'mon' ? '괴물' : h.weak ? '약점!' : h.stone ? '돌 블록' : '나무'; textOutlined(`떨어질 곳: ${on} · 손을 떼면 발사!`, lx, ly + 28, 22, h && h.weak ? C.forge : C.forgeHot); }
+      else text('아래로 당기면 세기가 올라가요', lx, ly + 28, 18, C.forgeHot, 'center', '700');
+    }
+    const tip = LEVEL_TIPS[state.level];
+    if (tip && state.used === 0) text(tip, W / 2, 84, 20, C.forgeHot, 'center', '700');
+  }
+  if (state.overlay) drawOverlay();
+}
+function drawOverlay() {
+  const o = state.overlay;
+  ctx.fillStyle = 'rgba(10,13,20,0.55)'; ctx.fillRect(0, 0, W, H);
+  if (o.kind === 'won') {
+    textOutlined('요새 함락!', W / 2, 250, 64, C.forge);
+    for (let i = 0; i < 3; i++) drawStar(W / 2 - 70 + i * 70, 340, 28, i < o.stars);
+    text(`${state.used}발 사용`, W / 2, 405, 26, C.text);
+    text(state.level + 1 < LEVELS.length ? '탭하거나 Enter: 다음 요새' : '탭하거나 Enter: 결과 보기', W / 2, 480, 24, C.dim, 'center', '600');
+  } else {
+    textOutlined(o.why === 'reached' ? '괴물이 투석기에 닿았다' : '돌이 다 떨어졌다', W / 2, 270, 52, '#d7b6e6');
+    text('탭하거나 R: 이 요새 다시', W / 2, 360, 24, C.dim, 'center', '600');
+  }
+}
+
+// ---- Scenes ---------------------------------------------------------------------------------
+const scenes = {
+  figures: {
+    update(dt) { state.t += dt; },
+    draw() {
+      // a line-up: catapult, stone, weak pillar, wood, grunt, brute
+      if (!state.figs) {
+        state.figs = true; clearMeshes(); for (const p of state.parts3) scene3.remove(p.m);
+        const items = [
+          { size: [0.4, 2.2, 0.4], weak: true, kind: 'wood', x: -3 }, { size: [0.4, 2.2, 0.4], kind: 'wood', x: -1.8 }, { size: [0.8, 0.8, 0.8], stone: true, kind: 'wood', x: -4.4 },
+          { size: [0.6, 0.8, 0.5], mon: 'grunt', kind: 'mon', x: 0 }, { size: [1.0, 1.2, 0.8], mon: 'brute', kind: 'mon', x: 1.6 },
+        ];
+        for (const it of items) { const m = it.kind === 'wood' ? makeWood(it) : makeMonster(it); m.position.set(it.x, it.size[1] / 2, -8); m.rotation.y = 0.35; scene3.add(m); meshes.set({ dead: false, figure: true }, m); }
+        flying.visible = true; flying.scale.setScalar(0.5); flying.position.set(3.4, 0.6, -8);
+        catapult.position.set(-6, 0, -9); catapult.rotation.y = -0.9; arm.rotation.x = 0.4; cupStone.visible = false; dots.forEach(d => (d.visible = false));
+        cam.position.set(0, 2.6, -1); cam.lookAt(0, 1, -8);
+      }
+      renderer.render(scene3, cam);
+      ctx.clearRect(0, 0, W, H);
+      text('등장하는 것들', W / 2, 50, 34, C.text);
+      [['투석기', -6.2, -9], ['돌 블록', -4.4, -8], ['약점 기둥', -3, -8], ['나무 기둥', -1.8, -8], ['고블린', 0, -8], ['오우거', 1.6, -8], ['돌', 3.4, -8]].forEach(([n, x, z]) => { const [px, py] = project(x, -0.2, z); text(n, px, py + 14, 20, C.text); });
+    },
+  },
+  title: {
+    update(dt) { state.t += dt; if (pressed('Enter') || pressed('Space') || pointer.released) { pointer.released = false; scene = 'play'; } },
+    draw() {
+      const a = state.t * 0.15; cam.position.set(Math.sin(a) * 6, 3.5, 6 + Math.cos(a) * 2); cam.lookAt(0, 2, -26);
+      syncMeshes(); renderer.render(scene3, cam);
+      ctx.clearRect(0, 0, W, H);
+      ctx.fillStyle = 'rgba(10,13,20,0.35)'; ctx.fillRect(0, 0, W, H);
+      textOutlined('투석 대장간', W / 2, 130, 76, C.forge);
+      text('뒤 위에서: 노리고, 당겨서, 무너뜨려라', W / 2, 200, 30, C.text, 'center', '600');
+      drawSteps(W / 2, 395, 1, Math.floor(state.t / 1.2) % 3);
+      text(LEGEND, W / 2, 492, 18, C.text, 'center', '600');
+      text('키보드: ← → 방향 · ↑ ↓ 세기 · Space 발사 · R 다시 · M 소리', W / 2, 590, 18, C.dim, 'center', '500');
+      const blink = 0.6 + 0.4 * Math.sin(state.t * 4); ctx.globalAlpha = blink; textOutlined('탭하거나 Enter로 시작', W / 2, 660, 30, C.white); ctx.globalAlpha = 1;
+    },
+  },
+  play: {
+    update(dt) {
+      state.t += dt;
+      const w = state.w, o = state.overlay;
+      if (o) {
+        o.t += dt;
+        const tap = pointer.released; pointer.released = false;
+        if (o.t > 0.4 && (pressed('Enter') || pressed('Space') || pressed('KeyR') || tap || (state.demo && o.t > 1.5))) {
+          if (o.kind === 'won') { if (state.level + 1 < LEVELS.length) newFortress(state.level + 1); else scene = 'results'; }
+          else newFortress(state.level);
+        }
+      } else if (w.phase === 'aim' && state.cam === 'aim') {
+        if (pressed('KeyR')) { newFortress(state.level); return; }
+        if (down.has('ArrowLeft')) state.yaw = Math.max(-tune.yawMax, state.yaw - 20 * dt);
+        if (down.has('ArrowRight')) state.yaw = Math.min(tune.yawMax, state.yaw + 20 * dt);
+        if (down.has('ArrowUp')) state.pull = Math.min(1, state.pull + 0.5 * dt);
+        if (down.has('ArrowDown')) state.pull = Math.max(0.05, state.pull - 0.5 * dt);
+        if (pointer.down) {
+          const dx = pointer.x - pointer.sx, dy = pointer.y - pointer.sy;
+          if (Math.hypot(dx, dy) > 6) {
+            state.yaw = Math.max(-tune.yawMax, Math.min(tune.yawMax, (pointer.yaw0 || 0) + dx * tune.yawPerPx));
+            const np = Math.max(0, Math.min(1, dy / tune.maxPull)); if (Math.floor(np * 10) !== Math.floor(state.pull * 10)) sfx.tick(np); state.pull = np;
+          }
+        }
+        if (pointer.released) { pointer.released = false; if (Math.hypot(pointer.x - pointer.sx, pointer.y - pointer.sy) > 12) fire(); }
+        if (pressed('Space')) fire();
+        if (state.demo && state.t > 1) {
+          const c = LEVELS[state.level].clear[state.used];
+          if (c) { state.yaw = c[0]; state.pull = c[1]; state.demoT = (state.demoT || 0) + dt; if (state.demoT > 0.8) { state.demoT = 0; fire(); } }
+        }
+      } else {
+        pointer.released = false;
+        if (pressed('KeyR') && w.phase !== 'flight') { newFortress(state.level); return; }
+        // slow motion at the moment of impact: the world steps less often, always in whole fixed steps
+        const scale = state.slow > 0 ? tune.slowmo : 1;
+        state.slow = Math.max(0, state.slow - dt);
+        state.acc = (state.acc || 0) + scale;
+        while (state.acc >= 1) { w.tick(); state.acc -= 1; }
+        if (state.cam === 'hold') { state.holdT += dt; if (state.holdT > tune.slowmoTime) state.cam = 'watch'; }
+      }
+      handleEvents();
+      stepFx(dt);
+    },
+    draw() {
+      stepCamera(1 / 60);
+      syncMeshes();
+      renderer.render(scene3, cam);
+      drawHud();
+    },
+  },
+  results: {
+    update(dt) { state.t += dt; if (pressed('Enter') || pressed('Space') || pointer.released) { pointer.released = false; reset(); scene = 'play'; } },
+    draw() {
+      renderer.render(scene3, cam);
+      ctx.clearRect(0, 0, W, H); ctx.fillStyle = 'rgba(10,13,20,0.7)'; ctx.fillRect(0, 0, W, H);
+      textOutlined('모든 요새 함락', W / 2, 150, 56, C.forge);
+      LEVELS.forEach((L, i) => { text(`${i + 1}. ${L.name}`, 440, 260 + i * 64, 28, C.text, 'left'); for (let k = 0; k < 3; k++) drawStar(760 + k * 46, 260 + i * 64, 18, k < (state.stars[i] || 0)); });
+      text('탭하거나 Enter로 새 판 시작', W / 2, 560, 28, C.text);
+    },
+  },
+};
+
+// ---- Loop: fixed step, frame time clamped ---------------------------------------------
+function step() {
+  if (pressed('KeyM')) { setMuted(!muted); hit.delete('KeyM'); }
+  scenes[scene].update(STEP); hit.clear();
+}
+let last, acc = 0, ALPHA = 1;
+function tick() {
+  const now = clock.now();
+  acc += Math.min(now - last, 0.25); last = now;
+  while (acc >= STEP) { step(); acc -= STEP; }
+  ALPHA = acc / STEP;
+  drawFrame();
+}
+function drawFrame() {
+  scenes[scene].draw();
+  if (muted) text('소리 꺼짐 (M)', W - 20, 96, 18, C.dim, 'right', '600');
+}
+function frame() { tick(); requestAnimationFrame(frame); }
+function timer() { if (document.visibilityState === 'visible' && clock.now() - last > 0.1) tick(); }
+
+window.game = {
+  get scene() { return scene; },
+  get state() { return state; },
+  goto(i) { newFortress(i); },
+  press(code) { hit.add(code); },
+  hold(code, on) { on ? down.add(code) : down.delete(code); },
+  get events() { return events; },
+  step(n = 1, draw = true, alpha = 1) {
+    for (let i = 0; i < n; i++) step();
+    if (draw) { ALPHA = alpha; drawFrame(); }
+  },
+};
+
+reset();
+scene = params.get('scene') || 'title';
+last = clock.now();
+if (params.get('manual') === '1') drawFrame();
+else { requestAnimationFrame(frame); setInterval(timer, 50); }
+</script>
+</body>
+</html>
