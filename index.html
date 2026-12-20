@@ -1,0 +1,640 @@
+<!doctype html>
+<!-- PROTOTYPE - NOT FOR PRODUCTION -->
+<!-- Question: 한 발이 만족스럽고, 무너진 뒤 원인이 된 조각을 가리킬 수 있는가? -->
+<!-- Date: 2026-12-20 -->
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>Catapult Forge</title>
+<meta name="claude:search" content="투석 대장간: a portrait browser game where you drag back a catapult and release to hit the glowing weak point of a wooden monster fortress so it collapses. Turn based: every shot lets the purple goblins and ogres march one step toward you. Cold slate-blue world with forge-orange highlights and gothic ruins. A physics siege puzzle in the spirit of launch-and-topple games.">
+<style>
+  html, body { margin: 0; height: 100%; background: #0d1118; overflow: hidden; }
+  body { font-variant-numeric: tabular-nums; -webkit-user-select: none; user-select: none; }
+  canvas { display: block; margin: 0 auto; touch-action: none; }
+</style>
+</head>
+<body>
+<canvas id="game"></canvas>
+<script src="config.js"></script>
+<script src="sim.js"></script>
+<script src="levels.js"></script>
+<script>
+'use strict';
+// ---- Built to be checked ----------------------------------------------------------------
+const params = new URLSearchParams(location.search);
+const tune = new Proxy({}, { get: (_, k) => CONFIG[k].value }); // live: tune.speed is CONFIG.speed.value
+const STEP = 1 / 60;            // simulation step in seconds; motion is per second, never per frame
+const W = 720, H = 1280;        // logical size: portrait, phone first
+const PIXEL = false;
+const FONT = '"Noto Sans KR","Apple SD Gothic Neo","Malgun Gothic","WenQuanYi Zen Hei",sans-serif';
+const TITLE = 'Catapult Forge';
+const CONTROLS = ['끌어서 조준, 놓으면 발사 (터치·마우스)', '키보드: ←→ 각도 · ↑↓ 세기 · Space 발사', 'R: 요새 다시 · M: 소리 끄기'];
+const clock = window.GAME_CLOCK || { now: () => performance.now() / 1000 };
+const CHEAP = params.get('render') === 'cheap';
+let seed;
+function rng() { // mulberry32; every random call reads this, never Math.random
+  seed = (seed + 0x6D2B79F5) | 0;
+  let t = Math.imul(seed ^ (seed >>> 15), seed | 1);
+  t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+  return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+}
+const events = [];
+
+// ---- Screen ---------------------------------------------------------------------------
+const canvas = document.getElementById('game');
+const ctx = canvas.getContext('2d');
+let viewScale = 1;
+function fit() {
+  const k = Math.min(innerWidth / W, innerHeight / H);
+  const r = k * (devicePixelRatio || 1);
+  viewScale = r;
+  canvas.width = Math.round(W * r); canvas.height = Math.round(H * r);
+  canvas.style.width = Math.round(W * k) + 'px'; canvas.style.height = Math.round(H * k) + 'px';
+  canvas.style.marginTop = Math.max(0, Math.floor((innerHeight - H * k) / 2)) + 'px';
+  ctx.setTransform(r, 0, 0, r, 0, 0);
+}
+addEventListener('resize', fit); fit();
+function text(s, x, y, size, c, align = 'center', weight = '700') {
+  ctx.fillStyle = c; ctx.font = `${weight} ${size}px ${FONT}`; ctx.textAlign = align;
+  ctx.textBaseline = 'middle'; ctx.fillText(s, x, y);
+}
+function textOutlined(s, x, y, size, c, align = 'center') {
+  ctx.font = `800 ${size}px ${FONT}`; ctx.textAlign = align; ctx.textBaseline = 'middle';
+  ctx.lineJoin = 'round'; ctx.lineWidth = Math.max(4, size / 6); ctx.strokeStyle = '#0c0f16';
+  ctx.strokeText(s, x, y); ctx.fillStyle = c; ctx.fillText(s, x, y);
+}
+
+// ---- Palette: Forge-Lit Siege. Cold world; only the player's acts glow forge orange -----
+const C = {
+  ink: '#10131b', skyTop: '#1f2b3f', skyLow: '#4a5d75', ruin: '#2e3d52', ruinFar: '#3a4b62',
+  moss: '#4a5a43', mossDark: '#33402f', earth: '#20262a', bone: '#c9c1ab', stone: '#9d9b93',
+  wood: '#7b6a57', woodDark: '#5a4b3d', woodLight: '#93806a',
+  forge: '#ff8a2a', forgeHot: '#ffd27a', white: '#fff6e0',
+  mon: '#6a3f7c', monDark: '#45274f', monEye: '#d8ff6a', violet: '#a35cc4', text: '#e9e4d8', dim: '#9aa3b2',
+};
+
+// ---- Input -------------------------------------------------------------------------------
+const down = new Set(), hit = new Set();
+const pressed = code => hit.has(code);
+addEventListener('keydown', e => {
+  startAudio();
+  if (!e.repeat) { down.add(e.code); hit.add(e.code); }
+  if (e.code === 'Space' || e.code.startsWith('Arrow')) e.preventDefault();
+});
+addEventListener('keyup', e => down.delete(e.code));
+addEventListener('blur', () => down.clear());
+const pointer = { down: false, sx: 0, sy: 0, x: 0, y: 0, tap: false };
+function toLogical(e) { const r = canvas.getBoundingClientRect(); return [(e.clientX - r.left) / r.width * W, (e.clientY - r.top) / r.height * H]; }
+canvas.addEventListener('pointerdown', e => {
+  startAudio(); canvas.setPointerCapture(e.pointerId);
+  const [x, y] = toLogical(e); pointer.down = true; pointer.sx = pointer.x = x; pointer.sy = pointer.y = y;
+});
+canvas.addEventListener('pointermove', e => { if (!pointer.down) return; const [x, y] = toLogical(e); pointer.x = x; pointer.y = y; });
+canvas.addEventListener('pointerup', e => {
+  if (!pointer.down) return; const [x, y] = toLogical(e); pointer.x = x; pointer.y = y;
+  pointer.down = false; pointer.released = true;
+});
+
+// ---- Audio -------------------------------------------------------------------------------
+let audio = null, muted = false, noiseBuf = null;
+function startAudio() {
+  if (!audio) {
+    const ac = window.GAME_AUDIO || new (window.AudioContext || window.webkitAudioContext)();
+    const out = ac.createGain(); out.gain.value = muted ? 0 : tune.volume;
+    out.connect(ac.destination); audio = { ac, out };
+    noiseBuf = ac.createBuffer(1, ac.sampleRate, ac.sampleRate);
+    const d = noiseBuf.getChannelData(0); for (let i = 0; i < d.length; i++) d[i] = rng() * 2 - 1;
+  }
+  if (audio.ac.state === 'suspended') audio.ac.resume();
+}
+function setMuted(m) { muted = m; if (audio) audio.out.gain.value = m ? 0 : tune.volume; }
+addEventListener('tune', () => setMuted(muted));
+function tone(freq, dur, type = 'square', vol = 0.3, slideTo = 0) {
+  if (!audio || muted) return;
+  const t = audio.ac.currentTime, o = audio.ac.createOscillator(), g = audio.ac.createGain();
+  o.type = type; o.frequency.setValueAtTime(freq, t);
+  if (slideTo) o.frequency.exponentialRampToValueAtTime(slideTo, t + dur);
+  g.gain.setValueAtTime(vol, t); g.gain.exponentialRampToValueAtTime(0.001, t + dur);
+  o.connect(g).connect(audio.out); o.start(t); o.stop(t + dur);
+}
+function noise(dur, filter, freq, vol, freqTo = 0) {
+  if (!audio || muted || !noiseBuf) return;
+  const t = audio.ac.currentTime, s = audio.ac.createBufferSource(), f = audio.ac.createBiquadFilter(), g = audio.ac.createGain();
+  s.buffer = noiseBuf; f.type = filter; f.frequency.setValueAtTime(freq, t);
+  if (freqTo) f.frequency.exponentialRampToValueAtTime(freqTo, t + dur);
+  g.gain.setValueAtTime(vol, t); g.gain.exponentialRampToValueAtTime(0.001, t + dur);
+  s.connect(f).connect(g).connect(audio.out); s.start(t, rng() * 0.5); s.stop(t + dur);
+}
+const sfx = {
+  launch() { noise(0.35, 'bandpass', 500, 0.5, 2400); tone(90, 0.18, 'triangle', 0.35, 50); },
+  thudWood(p) { const v = Math.min(0.6, 0.15 + p * 0.03); noise(0.18, 'lowpass', 900, v); tone(130, 0.14, 'triangle', v * 0.7, 70); },
+  crack() { noise(0.12, 'highpass', 1800, 0.45); tone(260, 0.1, 'square', 0.12, 90); noise(0.3, 'lowpass', 500, 0.3); },
+  kill() { tone(420, 0.3, 'sawtooth', 0.16, 110); noise(0.2, 'bandpass', 700, 0.2); },
+  step() { tone(70, 0.12, 'sine', 0.35, 45); },
+  win() { [392, 494, 587, 784].forEach((f, i) => setTimeout(() => tone(f, 0.25, 'triangle', 0.22), i * 90)); },
+  lose() { [330, 262, 196].forEach((f, i) => setTimeout(() => tone(f, 0.35, 'sawtooth', 0.14), i * 140)); },
+};
+
+// ---- World to screen --------------------------------------------------------------------
+const PX = 56, GY = 1010; // 56 px per metre; the ground's top edge on screen
+const sx = x => x * PX, sy = y => GY - y * PX;
+const CAT_X = 1.75; // m: the catapult's base; its cup at rest is tune.launchX, tune.launchY
+function tuneValues() { const o = {}; for (const k in CONFIG) o[k] = typeof CONFIG[k] === 'object' ? CONFIG[k].value : CONFIG[k]; return o; }
+
+// ---- Background, drawn once ---------------------------------------------------------------
+let bg = null;
+function buildBackground() {
+  bg = document.createElement('canvas'); bg.width = W * 2; bg.height = H * 2;
+  const b = bg.getContext('2d'); b.scale(2, 2);
+  const g = b.createLinearGradient(0, 0, 0, GY); g.addColorStop(0, C.skyTop); g.addColorStop(1, C.skyLow);
+  b.fillStyle = g; b.fillRect(0, 0, W, GY);
+  // cold mist bands
+  b.globalAlpha = 0.08; b.fillStyle = '#c8d6e8';
+  for (let i = 0; i < 5; i++) { b.beginPath(); b.ellipse(120 + i * 150, 560 + (i % 2) * 90, 260, 26, 0, 0, Math.PI * 2); b.fill(); }
+  b.globalAlpha = 1;
+  // far gothic ruin: a broken nave with pointed arches and a rose window
+  const ruin = (x0, base, scale, col) => {
+    b.fillStyle = col; b.beginPath();
+    b.moveTo(x0, base); b.lineTo(x0, base - 300 * scale); b.lineTo(x0 + 30 * scale, base - 360 * scale);
+    b.lineTo(x0 + 60 * scale, base - 300 * scale); b.lineTo(x0 + 60 * scale, base - 230 * scale);
+    b.lineTo(x0 + 250 * scale, base - 230 * scale); b.lineTo(x0 + 270 * scale, base - 270 * scale);
+    b.lineTo(x0 + 290 * scale, base - 215 * scale); b.lineTo(x0 + 340 * scale, base - 240 * scale);
+    b.lineTo(x0 + 340 * scale, base); b.closePath(); b.fill();
+    b.save(); b.globalCompositeOperation = 'destination-out';
+    for (let i = 0; i < 4; i++) { // pointed arch windows
+      const ax = x0 + (85 + i * 58) * scale, aw = 30 * scale, ab = base - 40 * scale, at = base - 170 * scale;
+      b.beginPath(); b.moveTo(ax, ab); b.lineTo(ax, at + aw); b.quadraticCurveTo(ax, at, ax + aw / 2, at - 12 * scale);
+      b.quadraticCurveTo(ax + aw, at, ax + aw, at + aw); b.lineTo(ax + aw, ab); b.closePath(); b.fill();
+    }
+    b.beginPath(); b.arc(x0 + 30 * scale, base - 250 * scale, 16 * scale, 0, Math.PI * 2); b.fill();
+    b.restore();
+  };
+  ruin(300, GY - 30, 1.1, C.ruinFar); ruin(-60, GY - 10, 0.8, C.ruin);
+  b.globalCompositeOperation = 'destination-over'; b.fillStyle = g; b.fillRect(0, 0, W, GY); // sky through the windows
+  b.globalCompositeOperation = 'source-over';
+  // ground: moss strip, earth, bone-coloured stones
+  b.fillStyle = C.earth; b.fillRect(0, GY, W, H - GY);
+  b.fillStyle = C.moss; b.fillRect(0, GY - 4, W, 22);
+  b.fillStyle = C.mossDark; for (let x = 0; x < W; x += 14) b.fillRect(x, GY + 14 + (x * 7) % 9, 8, 6);
+  b.strokeStyle = C.ink; b.lineWidth = 3; b.beginPath(); b.moveTo(0, GY - 4); b.lineTo(W, GY - 4); b.stroke();
+  for (let i = 0; i < 26; i++) {
+    const x = (i * 137) % W, y = GY + 40 + ((i * 53) % 200), r = 5 + (i * 7) % 9;
+    b.fillStyle = i % 3 ? '#2b3236' : C.bone; b.globalAlpha = i % 3 ? 1 : 0.35;
+    b.beginPath(); b.ellipse(x, y, r * 1.4, r, 0, 0, Math.PI * 2); b.fill();
+  }
+  b.globalAlpha = 1;
+}
+
+// ---- Figures ----------------------------------------------------------------------------
+function path(pts) { ctx.beginPath(); ctx.moveTo(pts[0][0], pts[0][1]); for (let i = 1; i < pts.length; i++) ctx.lineTo(pts[i][0], pts[i][1]); ctx.closePath(); }
+function drawWood(b, t) {
+  const w = b.hw * 2 * PX, h = b.hh * 2 * PX;
+  ctx.save(); ctx.translate(sx(b.x), sy(b.y)); ctx.rotate(-b.rot);
+  ctx.fillStyle = C.wood; ctx.fillRect(-w / 2, -h / 2, w, h);
+  // grain along the long side, planks seams
+  ctx.strokeStyle = C.woodDark; ctx.lineWidth = 2;
+  const long = w > h;
+  const n = Math.max(1, Math.floor((long ? h : w) / 12));
+  for (let i = 1; i <= n; i++) {
+    ctx.beginPath();
+    if (long) { const y = -h / 2 + (h * i) / (n + 1); ctx.moveTo(-w / 2 + 6, y); ctx.bezierCurveTo(-w / 6, y - 3, w / 6, y + 3, w / 2 - 6, y); }
+    else { const x = -w / 2 + (w * i) / (n + 1); ctx.moveTo(x, -h / 2 + 6); ctx.bezierCurveTo(x - 3, -h / 6, x + 3, h / 6, x, h / 2 - 6); }
+    ctx.stroke();
+  }
+  ctx.fillStyle = C.woodLight; if (long) ctx.fillRect(-w / 2, -h / 2, w, 3); else ctx.fillRect(-w / 2, -h / 2, 3, h);
+  // iron-free pegs at the ends
+  ctx.fillStyle = C.woodDark;
+  if (long) { ctx.fillRect(-w / 2 + 5, -2, 4, 4); ctx.fillRect(w / 2 - 9, -2, 4, 4); } else { ctx.fillRect(-2, -h / 2 + 5, 4, 4); ctx.fillRect(-2, h / 2 - 9, 4, 4); }
+  ctx.strokeStyle = C.ink; ctx.lineWidth = 3.5; ctx.strokeRect(-w / 2, -h / 2, w, h);
+  if (b.weak) { // the weak point: a glowing forge crack
+    const pulse = 0.6 + 0.4 * Math.sin(t * 5);
+    ctx.save(); ctx.shadowColor = C.forge; ctx.shadowBlur = CHEAP ? 0 : 14 * pulse;
+    ctx.strokeStyle = C.forge; ctx.lineWidth = 3.5; ctx.lineJoin = 'round';
+    ctx.beginPath();
+    if (long) { ctx.moveTo(-6, -h / 2); ctx.lineTo(4, -h / 6); ctx.lineTo(-5, h / 8); ctx.lineTo(5, h / 2); }
+    else { ctx.moveTo(-w / 2, -8); ctx.lineTo(-w / 6, 6); ctx.lineTo(w / 8, -6); ctx.lineTo(w / 2, 9); ctx.moveTo(-w / 2 + 2, 16); ctx.lineTo(w / 4, 26); }
+    ctx.stroke(); ctx.strokeStyle = C.forgeHot; ctx.lineWidth = 1.5; ctx.stroke(); ctx.restore();
+  }
+  ctx.restore();
+}
+function drawShot(x, y, rot, size, glow) {
+  const r = size / 2 * PX;
+  ctx.save(); ctx.translate(x, y); ctx.rotate(-rot);
+  if (glow && !CHEAP) { ctx.shadowColor = C.forge; ctx.shadowBlur = 18; }
+  const pts = [[-r, -r * 0.55], [-r * 0.6, -r], [r * 0.5, -r], [r, -r * 0.45], [r, r * 0.6], [r * 0.45, r], [-r * 0.55, r], [-r, r * 0.5]];
+  path(pts); ctx.fillStyle = C.stone; ctx.fill(); ctx.shadowBlur = 0;
+  ctx.strokeStyle = glow ? C.forge : C.ink; ctx.lineWidth = 3.5; ctx.stroke();
+  ctx.strokeStyle = '#6f6d66'; ctx.lineWidth = 2; // chisel marks
+  ctx.beginPath(); ctx.moveTo(-r * 0.4, -r * 0.3); ctx.lineTo(r * 0.2, -r * 0.5); ctx.moveTo(-r * 0.2, r * 0.4); ctx.lineTo(r * 0.5, r * 0.1); ctx.stroke();
+  ctx.restore();
+}
+function drawGrunt(x, y, rot, t, hurt) {
+  // a hunched goblin raider: horns, long arms, glowing eyes
+  ctx.save(); ctx.translate(x, y); ctx.rotate(-rot);
+  const bob = Math.sin(t * 4 + x) * 1.5;
+  ctx.translate(0, bob);
+  ctx.lineJoin = 'round'; ctx.strokeStyle = C.ink; ctx.lineWidth = 3;
+  // legs
+  ctx.fillStyle = C.monDark; ctx.fillRect(-10, 8, 7, 10); ctx.fillRect(3, 8, 7, 10);
+  ctx.strokeRect(-10, 8, 7, 10); ctx.strokeRect(3, 8, 7, 10);
+  // body
+  path([[-13, 10], [-14, -4], [-8, -14], [8, -14], [14, -4], [13, 10]]);
+  ctx.fillStyle = hurt ? '#a9a1b8' : C.mon; ctx.fill(); ctx.stroke();
+  // arms
+  ctx.fillStyle = C.monDark; path([[-14, -6], [-20, 6], [-17, 9], [-11, -1]]); ctx.fill(); ctx.stroke();
+  path([[14, -6], [20, 6], [17, 9], [11, -1]]); ctx.fill(); ctx.stroke();
+  // head with horns
+  ctx.fillStyle = C.mon;
+  path([[-9, -13], [-12, -22], [-16, -30], [-7, -24], [0, -26], [7, -24], [16, -30], [12, -22], [9, -13]]); ctx.fill(); ctx.stroke();
+  ctx.fillStyle = C.monEye; ctx.fillRect(-6, -20, 4, 3); ctx.fillRect(2, -20, 4, 3);
+  ctx.fillStyle = C.bone; ctx.fillRect(-4, -15, 2, 3); ctx.fillRect(2, -15, 2, 3); // tusks
+  ctx.restore();
+}
+function drawBrute(x, y, rot, t, hurt) {
+  // a broad ogre with a stone club and a spiked collar
+  ctx.save(); ctx.translate(x, y); ctx.rotate(-rot);
+  ctx.translate(0, Math.sin(t * 2.5 + x) * 1.2);
+  ctx.lineJoin = 'round'; ctx.strokeStyle = C.ink; ctx.lineWidth = 3.5;
+  ctx.fillStyle = C.monDark; ctx.fillRect(-17, 14, 12, 13); ctx.fillRect(5, 14, 12, 13);
+  ctx.strokeRect(-17, 14, 12, 13); ctx.strokeRect(5, 14, 12, 13);
+  path([[-22, 16], [-25, -8], [-16, -22], [16, -22], [25, -8], [22, 16]]);
+  ctx.fillStyle = hurt ? '#a9a1b8' : '#5d3570'; ctx.fill(); ctx.stroke();
+  ctx.fillStyle = '#3b2244'; path([[-14, 2], [14, 2], [12, 12], [-12, 12]]); ctx.fill(); // belly plate
+  // club
+  ctx.save(); ctx.translate(-24, -2); ctx.rotate(-0.5);
+  ctx.fillStyle = C.woodDark; ctx.fillRect(-3, -4, 6, 26); ctx.strokeRect(-3, -4, 6, 26);
+  ctx.fillStyle = C.stone; path([[-9, -16], [9, -16], [7, -2], [-7, -2]]); ctx.fill(); ctx.stroke();
+  ctx.restore();
+  // head, low between shoulders, one horn broken
+  ctx.fillStyle = '#5d3570'; path([[-10, -20], [-14, -30], [-20, -36], [-8, -33], [8, -33], [12, -36], [10, -30], [10, -20]]); ctx.fill(); ctx.stroke();
+  ctx.fillStyle = C.bone; for (let i = -3; i <= 3; i++) { path([[i * 6 - 3, -22], [i * 6 + 3, -22], [i * 6, -28]]); ctx.fill(); }
+  ctx.fillStyle = C.monEye; ctx.fillRect(-7, -30, 5, 3); ctx.fillRect(2, -30, 5, 3);
+  ctx.restore();
+}
+function drawMonster(b, t) {
+  const f = b.mon === 'brute' ? drawBrute : drawGrunt;
+  f(sx(b.x), sy(b.y), b.rot, t, false);
+}
+function drawCatapult(t, armAngle) {
+  const bx = sx(CAT_X), by = GY;
+  ctx.save(); ctx.lineJoin = 'round'; ctx.strokeStyle = C.ink; ctx.lineWidth = 3.5;
+  // base sled and wheels
+  ctx.fillStyle = C.woodDark; ctx.fillRect(bx - 52, by - 26, 104, 16); ctx.strokeRect(bx - 52, by - 26, 104, 16);
+  for (const wx of [bx - 36, bx + 36]) {
+    ctx.fillStyle = '#4a3e33'; ctx.beginPath(); ctx.arc(wx, by - 12, 12, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(wx - 8, by - 12); ctx.lineTo(wx + 8, by - 12); ctx.moveTo(wx, by - 20); ctx.lineTo(wx, by - 4); ctx.stroke();
+  }
+  // A-frame
+  ctx.fillStyle = C.wood;
+  path([[bx - 30, by - 26], [bx - 8, by - 82], [bx + 2, by - 82], [bx - 18, by - 26]]); ctx.fill(); ctx.stroke();
+  path([[bx + 30, by - 26], [bx + 8, by - 82], [bx - 2, by - 82], [bx + 18, by - 26]]); ctx.fill(); ctx.stroke();
+  ctx.fillRect(bx - 34, by - 66, 68, 9); ctx.strokeRect(bx - 34, by - 66, 68, 9);
+  // counterweight box
+  ctx.fillStyle = '#58554e'; ctx.fillRect(bx + 16, by - 58, 26, 24); ctx.strokeRect(bx + 16, by - 58, 26, 24);
+  // the arm: the player's tool, rimmed in forge light
+  ctx.save(); ctx.translate(bx, by - 78); ctx.rotate(armAngle);
+  if (!CHEAP) { ctx.shadowColor = C.forge; ctx.shadowBlur = 10; }
+  ctx.fillStyle = C.woodLight; ctx.fillRect(-6, -78, 12, 96);
+  ctx.shadowBlur = 0; ctx.strokeStyle = C.forge; ctx.lineWidth = 3; ctx.strokeRect(-6, -78, 12, 96);
+  // cup
+  ctx.fillStyle = C.woodDark; ctx.strokeStyle = C.ink; ctx.lineWidth = 3;
+  ctx.beginPath(); ctx.moveTo(-16, -86); ctx.quadraticCurveTo(0, -66, 16, -86); ctx.lineTo(12, -76); ctx.quadraticCurveTo(0, -62, -12, -76); ctx.closePath(); ctx.fill(); ctx.stroke();
+  ctx.restore();
+  // axle
+  ctx.fillStyle = C.forge; ctx.beginPath(); ctx.arc(bx, by - 78, 5, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+  ctx.restore();
+}
+
+// ---- Scenes ------------------------------------------------------------------------------
+let scene, state;
+function newFortress(i) {
+  const L = LEVELS[i];
+  state.level = i; state.sim = new CFSim.Sim(L, tuneValues());
+  state.shotsLeft = tune.shotsPerFortress; state.used = 0; state.overlay = null; state.freeze = 0;
+  state.particles = []; state.cause = null; state.shake = 0; state.arm = 0; state.flashes = [];
+  state.turnT = 0; state.msg = null; state.trail = [];
+  state.firstShotDone = i > 0 || state.firstShotDone;
+}
+function reset() {
+  seed = Number(params.get('seed')) || CONFIG.seed;
+  state = { t: 0, score: 0, gained: '', stars: [], angle: 34, power: 0.72, firstShotDone: false, demo: params.get('demo') === '1' };
+  newFortress(0);
+}
+function fireShot() {
+  const s = state.sim; if (s.phase !== 'aim' || state.overlay) return;
+  s.fire(state.angle * Math.PI / 180, state.power * tune.shotMaxSpeed);
+  state.shotsLeft--; state.used++; state.arm = 1; state.firstShotDone = true; state.trail = [];
+}
+function handleEvents() {
+  const s = state.sim;
+  for (const e of s.events) {
+    events.push(e);
+    if (e.type === 'launch') sfx.launch();
+    else if (e.type === 'impact') {
+      if (e.imp > 6 && state.freeze <= 0) { state.freeze = tune.hitstop; state.shake = tune.shake; state.flashes.push({ x: e.x, y: e.y, t: 0 }); }
+      if (e.other === 'wood' || e.other === 'mon') sfx.thudWood(e.imp);
+    } else if (e.type === 'break') {
+      sfx.crack();
+      for (let i = 0; i < 14; i++) {
+        state.particles.push({ x: e.x + (rng() - 0.5) * e.hw * 2, y: e.y + (rng() - 0.5) * e.hh * 2, vx: (rng() - 0.5) * 6, vy: rng() * 5, life: 0.9 + rng() * 0.6, kind: 'splinter', rot: rng() * 6 });
+      }
+      if (e.weak) for (let i = 0; i < 10; i++) state.particles.push({ x: e.x, y: e.y, vx: (rng() - 0.5) * 4, vy: rng() * 4, life: 0.7 + rng() * 0.5, kind: 'ember' });
+      if (e.first) state.cause = { x: e.x, y: e.y, rot: e.rot, hw: e.hw, hh: e.hh, t: 0, weak: e.weak };
+    } else if (e.type === 'kill') {
+      sfx.kill(); state.score++;
+      for (let i = 0; i < 12; i++) state.particles.push({ x: e.x, y: e.y, vx: (rng() - 0.5) * 3, vy: rng() * 3 + 1, life: 0.8 + rng() * 0.5, kind: 'smoke' });
+    } else if (e.type === 'march') sfx.step();
+    else if (e.type === 'won') {
+      const L = LEVELS[state.level], st = state.used <= L.par ? 3 : state.used <= L.par + 1 ? 2 : 1;
+      state.stars[state.level] = st; state.overlay = { kind: 'won', stars: st, t: 0 }; sfx.win();
+    } else if (e.type === 'lost') { state.overlay = { kind: 'lost', why: e.why, t: 0 }; sfx.lose(); }
+    else if (e.type === 'turn') {
+      if (s.phase === 'aim' && state.shotsLeft <= 0) { s.phase = 'lost'; state.overlay = { kind: 'lost', why: 'shots', t: 0 }; sfx.lose(); }
+    }
+  }
+  s.events.length = 0;
+}
+function aimFromPointer() {
+  const dx = pointer.sx - pointer.x, dy = pointer.sy - pointer.y; // pulled back: fire the other way
+  const len = Math.hypot(dx, dy);
+  if (len < 8) return false;
+  let a = Math.atan2(-dy, dx) * 180 / Math.PI;
+  a = Math.max(-10, Math.min(85, a));
+  state.angle = a; state.power = Math.max(0.15, Math.min(1, len / tune.maxPull));
+  return true;
+}
+function advance() { // leave a fortress overlay
+  const o = state.overlay; if (!o || o.t < 0.35) return;
+  if (o.kind === 'won') {
+    if (state.level + 1 < LEVELS.length) newFortress(state.level + 1);
+    else { state.gained = `별 ${state.stars.reduce((a, b) => a + b, 0)} / ${LEVELS.length * 3}`; scene = 'results'; }
+  } else newFortress(state.level);
+}
+
+const scenes = {
+  figures: {
+    update(dt) { state.t += dt; },
+    draw() {
+      ctx.drawImage(bg, 0, 0, W, H);
+      text('등장하는 것들', W / 2, 90, 40, C.text);
+      const t = state.t;
+      const items = [
+        ['고블린 습격병', () => drawGrunt(150, 330, 0, t, false)],
+        ['오우거 파수꾼', () => drawBrute(360, 325, 0, t, false)],
+        ['다듬은 돌 (탄)', () => drawShot(570, 320, 0.2, tune.shotSize, true)],
+        ['투석기', () => { ctx.save(); ctx.translate(150 - sx(CAT_X), 700 - GY); drawCatapult(t, -0.35); ctx.restore(); }],
+        ['나무 기둥', () => drawWood({ x: 360 / PX, y: (GY - 620) / PX, hw: 0.175, hh: 1.0, rot: 0, weak: false }, t)],
+        ['약점 (빛나는 균열)', () => drawWood({ x: 570 / PX, y: (GY - 620) / PX, hw: 0.175, hh: 1.0, rot: 0, weak: true }, t)],
+      ];
+      items.forEach(([name, f], i) => {
+        const x = [150, 360, 570][i % 3], y = i < 3 ? 400 : 740;
+        const k = i < 3 ? 2 : 1, cy = i < 3 ? 320 : 620; // small figures shown twice as big
+        ctx.save(); ctx.translate(x, cy); ctx.scale(k, k); ctx.translate(-x, -cy); f(); ctx.restore();
+        text(name, x, y, 24, C.text);
+      });
+    },
+  },
+  title: {
+    update(dt) {
+      state.t += dt;
+      if (pressed('Enter') || pressed('Space') || pointer.released) { pointer.released = false; reset(); scene = 'play'; }
+    },
+    draw() {
+      ctx.drawImage(bg, 0, 0, W, H);
+      drawCatapult(state.t, -0.35);
+      drawWood({ x: 10, y: 1.1, hw: 0.175, hh: 1.1, rot: 0, weak: true }, state.t);
+      drawWood({ x: 12, y: 1.1, hw: 0.175, hh: 1.1, rot: 0, weak: false }, state.t);
+      drawWood({ x: 11, y: 2.4, hw: 1.4, hh: 0.2, rot: 0, weak: false }, state.t);
+      drawGrunt(sx(10.6), sy(0.35), 0, state.t, false); drawGrunt(sx(11.4), sy(0.35), 0, state.t, false);
+      ctx.save(); if (!CHEAP) { ctx.shadowColor = C.forge; ctx.shadowBlur = 24; }
+      textOutlined('투석 대장간', W / 2, 230, 76, C.forge); ctx.restore();
+      text(TITLE.toUpperCase(), W / 2, 300, 24, C.dim, 'center', '600');
+      text('약점 하나를 맞혀, 요새를 무너뜨려라', W / 2, 370, 28, C.text, 'center', '500');
+      CONTROLS.forEach((c, i) => text(c, W / 2, 1090 + i * 40, 24, C.dim, 'center', '500'));
+      const blink = 0.6 + 0.4 * Math.sin(state.t * 4);
+      ctx.globalAlpha = blink; textOutlined('탭하거나 Enter로 시작', W / 2, 1230, 30, C.white); ctx.globalAlpha = 1;
+    },
+  },
+  play: {
+    update(dt) {
+      state.t += dt;
+      const s = state.sim;
+      if (pressed('KeyR')) { newFortress(state.level); return; }
+      if (state.overlay) {
+        state.overlay.t += dt;
+        if (pressed('Enter') || pressed('Space') || pointer.released) { pointer.released = false; advance(); }
+        stepFx(dt); return;
+      }
+      if (s.phase === 'aim') {
+        if (down.has('ArrowLeft')) state.angle = Math.min(85, state.angle + 40 * dt);
+        if (down.has('ArrowRight')) state.angle = Math.max(-10, state.angle - 40 * dt);
+        if (down.has('ArrowUp')) state.power = Math.min(1, state.power + 0.5 * dt);
+        if (down.has('ArrowDown')) state.power = Math.max(0.15, state.power - 0.5 * dt);
+        if (pointer.down) aimFromPointer();
+        if (pointer.released) { pointer.released = false; if (aimFromPointer()) fireShot(); }
+        if (pressed('Space') || pressed('Enter')) fireShot();
+        if (state.demo && s.phase === 'aim') {
+          const L = LEVELS[state.level], c = L.clear[state.used];
+          if (c && state.turnT > 0.6) { state.angle = c[0]; state.power = c[1]; fireShot(); }
+        }
+        state.turnT += dt;
+      } else {
+        pointer.released = false; state.turnT = 0;
+        if (state.freeze > 0) state.freeze -= dt;
+        else {
+          s.tick(dt);
+          if (s.shot) state.trail.push([s.shot.x, s.shot.y]); if (state.trail.length > 18) state.trail.shift();
+        }
+      }
+      handleEvents();
+      stepFx(dt);
+    },
+    draw() {
+      const s = state.sim, t = state.t;
+      ctx.save();
+      if (state.shake > 0) ctx.translate((rng() - 0.5) * state.shake, (rng() - 0.5) * state.shake);
+      ctx.drawImage(bg, 0, 0, W, H);
+      // danger line: where a monster reaches the catapult
+      const dx = sx(tune.dangerX);
+      ctx.save(); ctx.strokeStyle = C.violet; ctx.globalAlpha = 0.7; ctx.setLineDash([10, 8]); ctx.lineWidth = 3;
+      ctx.beginPath(); ctx.moveTo(dx, GY - 120); ctx.lineTo(dx, GY); ctx.stroke(); ctx.setLineDash([]);
+      ctx.fillStyle = C.violet; path([[dx - 10, GY - 132], [dx + 10, GY - 132], [dx, GY - 116]]); ctx.fill(); ctx.restore();
+      drawCatapult(t, -0.35 + state.arm * 1.25);
+      for (const b of s.bodies) if (b.kind === 'wood') drawWood(b, t);
+      for (const b of s.bodies) if (b.kind === 'mon') drawMonster(b, t);
+      // march warning: chevrons over every grounded monster
+      if (s.phase === 'aim' && !state.overlay) {
+        for (const m of s.monsters()) {
+          if (Math.abs(m.y - m.hh) > 0.12) continue;
+          const mx = sx(m.x), my = sy(m.y + m.hh) - 18;
+          ctx.save(); ctx.globalAlpha = 0.55 + 0.45 * Math.sin(t * 6); ctx.strokeStyle = C.violet; ctx.lineWidth = 4; ctx.lineJoin = 'round';
+          for (let k = 0; k < 2; k++) { ctx.beginPath(); ctx.moveTo(mx - 2 - k * 12, my - 8); ctx.lineTo(mx - 10 - k * 12, my); ctx.lineTo(mx - 2 - k * 12, my + 8); ctx.stroke(); }
+          ctx.restore();
+        }
+      }
+      // the shot and its ember trail
+      state.trail.forEach(([x, y], i) => { ctx.fillStyle = C.forge; ctx.globalAlpha = i / state.trail.length * 0.6; ctx.beginPath(); ctx.arc(sx(x), sy(y), 2 + i * 0.25, 0, Math.PI * 2); ctx.fill(); });
+      ctx.globalAlpha = 1;
+      if (s.shot) drawShot(sx(s.shot.x), sy(s.shot.y), s.shot.rot, tune.shotSize, true);
+      else if (s.phase === 'aim' && !state.overlay) {
+        drawShot(sx(tune.launchX), sy(tune.launchY), 0, tune.shotSize, true);
+      }
+      // aim preview: the real integrator, first part of the flight only
+      if (s.phase === 'aim' && !state.overlay) {
+        const pts = s.preview(state.angle * Math.PI / 180, state.power * tune.shotMaxSpeed, Math.round(tune.previewTime / STEP), STEP);
+        ctx.fillStyle = C.forgeHot;
+        pts.forEach((p, i) => { if (i % 3) return; ctx.globalAlpha = 1 - i / pts.length * 0.7; ctx.beginPath(); ctx.arc(sx(p[0]), sy(p[1]), 4, 0, Math.PI * 2); ctx.fill(); });
+        ctx.globalAlpha = 1;
+        if (pointer.down) { // the pull band
+          ctx.strokeStyle = C.forge; ctx.lineWidth = 3; ctx.setLineDash([6, 6]);
+          ctx.beginPath(); ctx.moveTo(pointer.sx, pointer.sy); ctx.lineTo(pointer.x, pointer.y); ctx.stroke(); ctx.setLineDash([]);
+          ctx.fillStyle = C.forge; ctx.beginPath(); ctx.arc(pointer.x, pointer.y, 9, 0, Math.PI * 2); ctx.fill();
+        }
+      }
+      // the cause: the first piece that broke, outlined in forge light
+      if (state.cause) {
+        const c = state.cause, a = Math.max(0, 1 - c.t / tune.causeTime);
+        ctx.save(); ctx.globalAlpha = a; ctx.translate(sx(c.x), sy(c.y)); ctx.rotate(-c.rot);
+        if (!CHEAP) { ctx.shadowColor = C.forge; ctx.shadowBlur = 16; }
+        ctx.strokeStyle = C.forge; ctx.lineWidth = 4; ctx.setLineDash([8, 5]);
+        ctx.strokeRect(-c.hw * PX - 4, -c.hh * PX - 4, c.hw * 2 * PX + 8, c.hh * 2 * PX + 8);
+        ctx.restore();
+        ctx.save(); ctx.globalAlpha = a;
+        const ly = sy(c.y + c.hh) - 46;
+        ctx.strokeStyle = C.forge; ctx.lineWidth = 3; ctx.beginPath(); ctx.moveTo(sx(c.x), sy(c.y + c.hh) - 8); ctx.lineTo(sx(c.x), ly + 16); ctx.stroke();
+        textOutlined(c.weak ? '원인: 약점!' : '원인', sx(c.x), ly, 28, C.forgeHot);
+        ctx.restore();
+      }
+      // particles
+      for (const p of state.particles) {
+        const a = Math.min(1, p.life);
+        ctx.globalAlpha = a;
+        if (p.kind === 'splinter') { ctx.save(); ctx.translate(sx(p.x), sy(p.y)); ctx.rotate(p.rot); ctx.fillStyle = C.woodLight; ctx.fillRect(-7, -2, 14, 4); ctx.strokeStyle = C.ink; ctx.lineWidth = 1.5; ctx.strokeRect(-7, -2, 14, 4); ctx.restore(); }
+        else if (p.kind === 'ember') { ctx.fillStyle = C.forgeHot; ctx.fillRect(sx(p.x) - 2, sy(p.y) - 2, 4, 4); }
+        else if (p.kind === 'smoke') { ctx.fillStyle = C.violet; ctx.beginPath(); ctx.arc(sx(p.x), sy(p.y), 10 * (1.6 - a), 0, Math.PI * 2); ctx.fill(); }
+      }
+      ctx.globalAlpha = 1;
+      // white-hot impact flashes
+      for (const f of state.flashes) {
+        const a = 1 - f.t / 0.22; if (a <= 0) continue;
+        ctx.globalAlpha = a; ctx.fillStyle = C.white; ctx.beginPath(); ctx.arc(sx(f.x), sy(f.y), 18 + f.t * 260, 0, Math.PI * 2); ctx.fill();
+        ctx.strokeStyle = C.forge; ctx.lineWidth = 5; ctx.stroke();
+      }
+      ctx.globalAlpha = 1;
+      ctx.restore();
+      drawHud();
+      if (state.overlay) drawOverlay();
+    },
+  },
+  results: {
+    update(dt) { state.t += dt; if (pressed('Enter') || pressed('Space') || pointer.released) { pointer.released = false; reset(); scene = 'play'; } },
+    draw() {
+      ctx.drawImage(bg, 0, 0, W, H);
+      ctx.fillStyle = 'rgba(10,13,20,0.6)'; ctx.fillRect(0, 0, W, H);
+      ctx.save(); if (!CHEAP) { ctx.shadowColor = C.forge; ctx.shadowBlur = 20; }
+      textOutlined('세 요새 모두 함락', W / 2, 330, 56, C.forge); ctx.restore();
+      LEVELS.forEach((L, i) => {
+        text(`${i + 1}. ${L.name}`, 150, 470 + i * 90, 32, C.text, 'left');
+        for (let k = 0; k < 3; k++) drawStar(470 + k * 56, 470 + i * 90, 22, k < (state.stars[i] || 0));
+      });
+      textOutlined(state.gained, W / 2, 800, 44, C.forgeHot);
+      text('탭하거나 Enter로 처음부터', W / 2, 1000, 30, C.text);
+    },
+  },
+};
+function stepFx(dt) {
+  for (const p of state.particles) { p.vy -= 9 * dt; p.x += p.vx * dt; p.y += p.vy * dt; p.life -= dt; if (p.rot != null) p.rot += dt * 8; if (p.y < 0) { p.y = 0; p.vy *= -0.3; p.vx *= 0.6; } }
+  state.particles = state.particles.filter(p => p.life > 0);
+  for (const f of state.flashes) f.t += dt; state.flashes = state.flashes.filter(f => f.t < 0.25);
+  if (state.cause) { state.cause.t += dt; if (state.cause.t > tune.causeTime) state.cause = null; }
+  state.shake = Math.max(0, state.shake - 40 * dt);
+  state.arm = Math.max(0, state.arm - 2.2 * dt);
+}
+function drawStar(x, y, r, on) {
+  const pts = []; for (let i = 0; i < 10; i++) { const a = -Math.PI / 2 + i * Math.PI / 5, rr = i % 2 ? r * 0.45 : r; pts.push([x + Math.cos(a) * rr, y + Math.sin(a) * rr]); }
+  path(pts); ctx.fillStyle = on ? C.forge : '#3a4252'; ctx.fill(); ctx.strokeStyle = C.ink; ctx.lineWidth = 3; ctx.stroke();
+}
+function drawHud() {
+  const s = state.sim, L = LEVELS[state.level];
+  ctx.fillStyle = 'rgba(12,15,22,0.55)'; ctx.fillRect(0, 0, W, 112);
+  text(`요새 ${state.level + 1} / ${LEVELS.length}`, 28, 36, 30, C.text, 'left', '800');
+  text(L.name, 28, 76, 24, C.dim, 'left', '600');
+  // stones left
+  for (let i = 0; i < tune.shotsPerFortress; i++) {
+    const on = i < state.shotsLeft;
+    ctx.globalAlpha = on ? 1 : 0.3;
+    drawShot(W - 40 - i * 40, 40, 0.3, 0.5, on);
+  }
+  ctx.globalAlpha = 1;
+  text(`별 3개: ${L.par}발 안에`, W - 24, 84, 22, C.dim, 'right', '600');
+  text(`괴물 ${s.monsters().length}`, W / 2, 36, 28, '#d7b6e6', 'center', '800');
+  // teaching line under the ground, only until the first shot
+  if (!state.firstShotDone && s.phase === 'aim') {
+    const a = 0.6 + 0.4 * Math.sin(state.t * 3);
+    ctx.globalAlpha = a; textOutlined('화면을 끌어 당겼다 놓으세요', W / 2, 1110, 32, C.white); ctx.globalAlpha = 1;
+    text('주황색 균열이 약점이에요', W / 2, 1160, 24, C.forgeHot, 'center', '600');
+  } else if (s.phase === 'aim' && state.level >= 1 && state.used === 0) {
+    text('보라 화살표: 쏠 때마다 괴물이 한 칸 다가와요', W / 2, 1120, 24, '#d7b6e6', 'center', '600');
+  } else if (s.phase === 'aim') {
+    text(`각도 ${Math.round(state.angle)}° · 세기 ${Math.round(state.power * 100)}%`, W / 2, 1120, 24, C.dim, 'center', '600');
+  }
+}
+function drawOverlay() {
+  const o = state.overlay, a = Math.min(1, o.t * 4);
+  ctx.globalAlpha = a; ctx.fillStyle = 'rgba(10,13,20,0.62)'; ctx.fillRect(0, 380, W, 380);
+  if (o.kind === 'won') {
+    ctx.save(); if (!CHEAP) { ctx.shadowColor = C.forge; ctx.shadowBlur = 20; }
+    textOutlined('요새 함락!', W / 2, 460, 60, C.forge); ctx.restore();
+    for (let k = 0; k < 3; k++) drawStar(W / 2 - 80 + k * 80, 560, 30 * Math.min(1, Math.max(0, (o.t - k * 0.15) * 5)), k < o.stars);
+    text(`${state.used}발 사용`, W / 2, 630, 28, C.text);
+    text(state.level + 1 < LEVELS.length ? '탭하거나 Enter: 다음 요새 · R: 다시' : '탭하거나 Enter: 결과 보기', W / 2, 700, 26, C.dim, 'center', '600');
+  } else {
+    textOutlined(o.why === 'shots' ? '돌이 다 떨어졌다' : '괴물이 투석기에 닿았다', W / 2, 470, 48, '#d7b6e6');
+    text('요새를 처음 모습으로 되돌려요', W / 2, 560, 28, C.text);
+    text('탭하거나 Enter / R: 다시 도전', W / 2, 640, 28, C.dim, 'center', '600');
+  }
+  ctx.globalAlpha = 1;
+}
+
+// ---- Loop: fixed step, frame time clamped ---------------------------------------------
+function step() {
+  if (pressed('KeyM')) { setMuted(!muted); hit.delete('KeyM'); }
+  scenes[scene].update(STEP); hit.clear();
+}
+let last, acc = 0, ALPHA = 1;
+function tick() {
+  const now = clock.now();
+  acc += Math.min(now - last, 0.25); last = now;
+  while (acc >= STEP) { step(); acc -= STEP; }
+  ALPHA = acc / STEP;
+  drawFrame();
+}
+function drawFrame() {
+  scenes[scene].draw();
+  if (muted) text('소리 꺼짐 (M)', W - 24, 140, 20, C.dim, 'right', '600');
+}
+function frame() { tick(); requestAnimationFrame(frame); }
+function timer() { if (document.visibilityState === 'visible' && clock.now() - last > 0.1) tick(); }
+
+window.game = {
+  get scene() { return scene; },
+  get state() { return state; },
+  press(code) { hit.add(code); },
+  hold(code, on) { on ? down.add(code) : down.delete(code); },
+  get events() { return events; },
+  step(n = 1, draw = true, alpha = 1) {
+    for (let i = 0; i < n; i++) step();
+    if (draw) { ALPHA = alpha; drawFrame(); }
+  },
+};
+
+buildBackground();
+reset();
+scene = params.get('scene') || 'title';
+last = clock.now();
+if (params.get('manual') === '1') drawFrame();
+else { requestAnimationFrame(frame); setInterval(timer, 50); }
+</script>
+</body>
+</html>
