@@ -1,0 +1,549 @@
+<!doctype html>
+<!-- PROTOTYPE - NOT FOR PRODUCTION -->
+<!-- Question: 무기 칸에 룬을 끼워 맞춘 것이 전투에서 눈에 보이게 터질 때, '짠 게 딱 맞아떨어지는' 맛이 나는가? -->
+<!-- Date: 2026-12-21 -->
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>Rune Forge</title>
+<meta name="claude:search" content="룬 대장간 (Rune Forge): a landscape browser roguelite. Between waves you drag runes (fire, frost, bolt, split, haste, amplify) into the cells of your weapon; runes that touch make named combos (steam burst, fire chain, ice chain, volley) shown as glowing links. Then you hold to aim and shoot at monsters walking toward your forge gate, and the build you made shows in every hit. Six waves and a boss, one rune drafted from three after each wave, the weapon grows. Cold slate-blue world with forge-orange highlights.">
+<style>
+  html, body { margin: 0; height: 100%; background: #0d1118; overflow: hidden; }
+  body { font-variant-numeric: tabular-nums; -webkit-user-select: none; user-select: none; }
+  canvas { display: block; margin: 0 auto; touch-action: none; }
+  #turn { display: none; position: fixed; inset: 0; background: #0d1118; color: #e9e4d8; font: 700 22px sans-serif; align-items: center; justify-content: center; text-align: center; padding: 24px; }
+  @media (orientation: portrait) and (max-width: 900px) { #turn { display: flex; } }
+</style>
+</head>
+<body>
+<canvas id="game"></canvas>
+<div id="turn">휴대폰을 가로로 돌려 주세요<br>Turn your phone sideways</div>
+<script src="config.js"></script>
+<script src="rules.js"></script>
+<script>
+'use strict';
+// ---- Built to be checked ----------------------------------------------------------------
+const params = new URLSearchParams(location.search);
+const tune = new Proxy({}, { get: (_, k) => CONFIG[k].value }); // live: tune.x is CONFIG.x.value
+function tuneValues() { const o = {}; for (const k in CONFIG) o[k] = typeof CONFIG[k] === 'object' ? CONFIG[k].value : CONFIG[k]; return o; }
+const STEP = 1 / 60;            // simulation step in seconds
+const W = 1280, H = 720;        // logical size: landscape
+const FONT = '"Noto Sans KR","Apple SD Gothic Neo","Malgun Gothic","WenQuanYi Zen Hei",sans-serif';
+const clock = window.GAME_CLOCK || { now: () => performance.now() / 1000 };
+let seed;
+function rng() { // mulberry32; every random call reads this, never Math.random
+  seed = (seed + 0x6D2B79F5) | 0;
+  let t = Math.imul(seed ^ (seed >>> 15), seed | 1);
+  t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+  return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+}
+const events = [];
+const { RUNES, KINDS, COMBOS, SHAPES, MONSTERS, WAVES, cells, key, computeBuild, score, autoPlace, Fight } = RF;
+
+// ---- Screen ---------------------------------------------------------------------------
+const canvas = document.getElementById('game');
+const ctx = canvas.getContext('2d');
+function fit() {
+  const k = Math.min(innerWidth / W, innerHeight / H), r = k * (devicePixelRatio || 1);
+  canvas.width = Math.round(W * r); canvas.height = Math.round(H * r);
+  canvas.style.width = Math.round(W * k) + 'px'; canvas.style.height = Math.round(H * k) + 'px';
+  canvas.style.marginTop = Math.max(0, Math.floor((innerHeight - H * k) / 2)) + 'px';
+  ctx.setTransform(r, 0, 0, r, 0, 0);
+}
+addEventListener('resize', fit); fit();
+function text(s, x, y, size, c, align = 'center', weight = '700') {
+  ctx.fillStyle = c; ctx.font = `${weight} ${size}px ${FONT}`; ctx.textAlign = align; ctx.textBaseline = 'middle'; ctx.fillText(s, x, y);
+}
+function textOutlined(s, x, y, size, c, align = 'center') {
+  ctx.font = `800 ${size}px ${FONT}`; ctx.textAlign = align; ctx.textBaseline = 'middle';
+  ctx.lineJoin = 'round'; ctx.lineWidth = Math.max(4, size / 6); ctx.strokeStyle = '#0c0f16';
+  ctx.strokeText(s, x, y); ctx.fillStyle = c; ctx.fillText(s, x, y);
+}
+function rr(x, y, w, h, r) { ctx.beginPath(); ctx.roundRect(x, y, w, h, r); }
+
+// ---- Palette: Forge-Lit. Cold world; runes and the player's acts glow -------------------
+const C = {
+  ink: '#10131b', bg: '#151b26', bgHi: '#1f2838', panel: '#1b2230', line: '#2f3a4e',
+  steel: '#8b96a8', steelDark: '#4b5466', forge: '#ff8a2a', forgeHot: '#ffd27a', white: '#fff6e0',
+  text: '#e9e4d8', dim: '#9aa3b2', heart: '#ff5a6a', ground: '#1c2420', groundHi: '#26302a',
+};
+
+// ---- Input ---------------------------------------------------------------------------
+const down = new Set(), hit = new Set();
+const pressed = code => hit.has(code);
+addEventListener('keydown', e => { startAudio(); if (!e.repeat) { down.add(e.code); hit.add(e.code); } if (e.code === 'Space' || e.code.startsWith('Arrow')) e.preventDefault(); });
+addEventListener('keyup', e => down.delete(e.code));
+addEventListener('blur', () => down.clear());
+const pointer = { down: false, x: 0, y: 0, sx: 0, sy: 0, pressed: false, released: false, moved: false };
+function toLogical(e) { const r = canvas.getBoundingClientRect(); return [(e.clientX - r.left) / r.width * W, (e.clientY - r.top) / r.height * H]; }
+canvas.addEventListener('pointerdown', e => { startAudio(); canvas.setPointerCapture(e.pointerId); const [x, y] = toLogical(e); Object.assign(pointer, { down: true, x, y, sx: x, sy: y, pressed: true, moved: false }); });
+canvas.addEventListener('pointermove', e => { const [x, y] = toLogical(e); pointer.x = x; pointer.y = y; if (Math.hypot(x - pointer.sx, y - pointer.sy) > 10) pointer.moved = true; });
+canvas.addEventListener('pointerup', () => { if (pointer.down) { pointer.down = false; pointer.released = true; } });
+canvas.addEventListener('pointercancel', () => { pointer.down = false; });
+
+// ---- Sound: made in code --------------------------------------------------------------
+let audio = null, muted = false, noiseBuf = null;
+function startAudio() {
+  if (audio) return; const AC = window.AudioContext || window.webkitAudioContext; if (!AC) return;
+  const ac = new AC(), out = ac.createGain(); out.gain.value = muted ? 0 : tune.volume; out.connect(ac.destination); audio = { ac, out };
+  noiseBuf = ac.createBuffer(1, ac.sampleRate, ac.sampleRate); const d = noiseBuf.getChannelData(0); let s = 12345;
+  for (let i = 0; i < d.length; i++) { s = (s * 16807) % 2147483647; d[i] = s / 1073741823 - 1; }
+}
+function setMuted(m) { muted = m; if (audio) audio.out.gain.value = m ? 0 : tune.volume; }
+function tone(freq, dur, type = 'square', vol = 0.3, slideTo = 0) {
+  if (!audio) return; const { ac, out } = audio, o = ac.createOscillator(), g = ac.createGain(), t = ac.currentTime;
+  o.type = type; o.frequency.setValueAtTime(freq, t); if (slideTo) o.frequency.exponentialRampToValueAtTime(slideTo, t + dur);
+  g.gain.setValueAtTime(vol, t); g.gain.exponentialRampToValueAtTime(0.001, t + dur); o.connect(g); g.connect(out); o.start(t); o.stop(t + dur);
+}
+function noise(dur, filter, freq, vol, freqTo = 0) {
+  if (!audio) return; const { ac, out } = audio, n = ac.createBufferSource(), f = ac.createBiquadFilter(), g = ac.createGain(), t = ac.currentTime;
+  n.buffer = noiseBuf; f.type = filter; f.frequency.setValueAtTime(freq, t); if (freqTo) f.frequency.exponentialRampToValueAtTime(freqTo, t + dur);
+  g.gain.setValueAtTime(vol, t); g.gain.exponentialRampToValueAtTime(0.001, t + dur); n.connect(f); f.connect(g); g.connect(out); n.start(t); n.stop(t + dur);
+}
+let lastShootSfx = 0;
+const sfx = {
+  place() { tone(180, 0.09, 'triangle', 0.25, 120); noise(0.06, 'lowpass', 1200, 0.2); },
+  pick() { tone(520, 0.05, 'triangle', 0.12); },
+  combo() { [660, 880, 1320].forEach((f, i) => setTimeout(() => tone(f, 0.18, 'triangle', 0.16), i * 60)); },
+  shoot() { const t = clock.now(); if (t - lastShootSfx < 0.07) return; lastShootSfx = t; noise(0.06, 'bandpass', 2400, 0.08, 900); },
+  hit() { tone(300, 0.05, 'square', 0.05, 160); },
+  steam() { noise(0.25, 'lowpass', 1600, 0.22, 300); },
+  chain() { noise(0.12, 'highpass', 3000, 0.12); tone(1200, 0.08, 'sawtooth', 0.05, 400); },
+  kill() { tone(240, 0.14, 'triangle', 0.14, 90); },
+  breach() { tone(120, 0.35, 'sawtooth', 0.25, 60); noise(0.3, 'lowpass', 500, 0.3); },
+  wave() { [392, 523, 659].forEach((f, i) => setTimeout(() => tone(f, 0.22, 'triangle', 0.2), i * 90)); },
+  win() { [392, 494, 587, 784, 988].forEach((f, i) => setTimeout(() => tone(f, 0.3, 'triangle', 0.22), i * 110)); },
+  lose() { [330, 262, 196, 147].forEach((f, i) => setTimeout(() => tone(f, 0.4, 'sawtooth', 0.14), i * 150)); },
+};
+
+// ---- Layout of the forge screen --------------------------------------------------------
+const CELL = 112, GAP = 10;
+function gridOrigin() { // the weapon's grid, centred in the left half
+  const sh = SHAPES[state.run.shape], cols = sh.rows[0].length, rows = sh.rows.length;
+  return [330 - (cols * (CELL + GAP) - GAP) / 2, 320 - (rows * (CELL + GAP) - GAP) / 2];
+}
+function cellRect(x, y) { const [ox, oy] = gridOrigin(); return [ox + x * (CELL + GAP), oy + y * (CELL + GAP), CELL, CELL]; }
+function cellAt(px, py) {
+  for (const [x, y] of cells(SHAPES[state.run.shape])) { const [cx, cy, w, h] = cellRect(x, y); if (px >= cx && px < cx + w && py >= cy && py < cy + h) return key(x, y); }
+  return null;
+}
+const HAND = { x: 720, y: 430, cols: 5, size: 92, gap: 12 };
+function handRect(i) { return [HAND.x + (i % HAND.cols) * (HAND.size + HAND.gap), HAND.y + Math.floor(i / HAND.cols) * (HAND.size + HAND.gap), HAND.size, HAND.size]; }
+function handAt(px, py) { for (let i = 0; i < 10; i++) { const [x, y, w, h] = handRect(i); if (px >= x && px < x + w && py >= y && py < y + h) return i; } return -1; }
+const inHandArea = (px, py) => px > HAND.x - 20 && py > HAND.y - 50 && py < HAND.y + 2 * (HAND.size + HAND.gap) + 10;
+const DRAFT = { x: 730, y: 140, w: 160, h: 210, gap: 16 };
+function draftRect(i) { return [DRAFT.x + i * (DRAFT.w + DRAFT.gap), DRAFT.y, DRAFT.w, DRAFT.h]; }
+const BTN = [1010, 640, 240, 60];
+const inRect = (px, py, [x, y, w, h]) => px >= x && px < x + w && py >= y && py < y + h;
+
+// ---- State --------------------------------------------------------------------------------
+let scene, state;
+function newRun() {
+  state.run = { wave: 0, hand: ['fire'], grid: {}, shape: 0, hearts: tune.hearts, draft: null, grew: false };
+  makeDraft();
+  scene = 'forge'; state.forgeT = 0; state.sel = null; state.drag = null;
+}
+function makeDraft() {
+  const pool = [...KINDS], opts = []; // three different runes
+  for (let i = 0; i < tune.draftSize && pool.length; i++) opts.push(pool.splice(Math.floor(rng() * pool.length), 1)[0]);
+  state.run.draft = opts;
+}
+function build() { return computeBuild(state.run.grid, tuneValues()); }
+function startFight() {
+  const b = build(); state.build = b;
+  state.fight = new Fight(state.run.wave, b.stats, tuneValues(), rng, W, H);
+  state.fight.hero.y = 420;
+  state.aim = 0; state.fx = []; state.shout = []; state.shownCombo = {}; state.overlay = null; state.fightT = 0;
+  scene = 'play'; sfx.wave();
+}
+function reset() {
+  seed = Number(params.get('seed')) || CONFIG.seed;
+  state = { t: 0, demo: params.get('demo') === '1', fx: [], shout: [] };
+  state.run = { wave: 0, hand: [], grid: {}, shape: 0, hearts: tune.hearts, draft: null };
+}
+
+// ---- Forge: picking, dragging, placing runes ---------------------------------------------
+function takeFrom(src) { // src: {hand: i} or {cell: k}
+  const r = state.run;
+  if (src.hand != null) return r.hand.splice(src.hand, 1)[0];
+  const k = r.grid[src.cell]; delete r.grid[src.cell]; return k;
+}
+function putRune(kind, src, dst) { // drop kind (taken from src) at dst; a rune already there goes back where kind came from
+  const r = state.run, before = build().links.length;
+  if (dst && dst.cell) {
+    const there = r.grid[dst.cell]; r.grid[dst.cell] = kind;
+    if (there) { if (src.cell) r.grid[src.cell] = there; else r.hand.splice(Math.min(src.hand, r.hand.length), 0, there); }
+    sfx.place();
+  } else { if (src.hand != null) r.hand.splice(Math.min(src.hand, r.hand.length), 0, kind); else r.hand.push(kind); }
+  const after = build().links.length;
+  if (after > before) { sfx.combo(); state.comboFlash = 1; }
+}
+function forgeInput() {
+  const r = state.run, p = pointer;
+  if (r.draft) { // choose one of three first
+    if (p.released) { p.released = false; for (let i = 0; i < r.draft.length; i++) if (inRect(p.x, p.y, draftRect(i))) { r.hand.push(r.draft[i]); r.draft = null; sfx.place(); break; } }
+    for (let i = 1; i <= r.draft?.length; i++) if (pressed('Digit' + i)) { r.hand.push(r.draft[i - 1]); r.draft = null; sfx.place(); break; }
+    p.pressed = false; return;
+  }
+  if (p.pressed) {
+    p.pressed = false;
+    const c = cellAt(p.x, p.y), h = handAt(p.x, p.y);
+    if (state.sel) { // a rune was chosen by tap: this tap puts it down
+      const src = state.sel; state.sel = null;
+      if (c) { const kind = takeFrom(src); const dst = { cell: c }; if (src.cell === c) r.grid[c] = kind; else putRune(kind, src, dst); p.used = true; return; }
+      if (inHandArea(p.x, p.y) && src.cell) { putRune(takeFrom(src), src, null); p.used = true; return; }
+    }
+    if (c && r.grid[c]) { state.drag = { src: { cell: c }, kind: r.grid[c] }; sfx.pick(); }
+    else if (h >= 0 && h < r.hand.length) { state.drag = { src: { hand: h }, kind: r.hand[h] }; sfx.pick(); }
+    p.used = false;
+  }
+  if (p.released) {
+    p.released = false;
+    if (state.drag) {
+      const d = state.drag; state.drag = null;
+      if (!p.moved) { state.sel = d.src; return; } // a tap: choose it, the next tap places it
+      const c = cellAt(p.x, p.y), kind = takeFrom(d.src);
+      if (c) putRune(kind, d.src, { cell: c }); else putRune(kind, d.src, null);
+      return;
+    }
+    if (!p.used && inRect(p.x, p.y, BTN)) startFight();
+  }
+  if (pressed('Enter')) startFight();
+  if (pressed('KeyA')) { autoArrange(); sfx.combo(); }
+}
+/** Put every rune where it helps most (the demo's hand, and the A key); what does not fit stays in the hand. */
+function autoArrange() {
+  const r = state.run, all = [...r.hand, ...Object.values(r.grid)], g = autoPlace(all, SHAPES[r.shape], tuneValues()), left = [...all];
+  for (const u of Object.values(g)) left.splice(left.indexOf(u), 1);
+  r.grid = g; r.hand = left;
+}
+
+// ---- Fight -----------------------------------------------------------------------------
+function fightInput(dt) {
+  const f = state.fight, h = f.hero;
+  let firing = false;
+  if (state.demo) { const m = f.target(); if (m) { state.aim = f.aimAt(m); firing = true; } }
+  else {
+    if (pointer.down) { state.aim = Math.atan2(pointer.y - (h.y - 18), pointer.x - (h.x + 30)); firing = true; }
+    if (down.has('ArrowUp')) state.aim -= 1.6 * dt;
+    if (down.has('ArrowDown')) state.aim += 1.6 * dt;
+    if (down.has('Space')) firing = true;
+    if (pressed('KeyF')) state.autoAim = !state.autoAim;
+    if (state.autoAim) { const m = f.target(); if (m) state.aim = f.aimAt(m); }
+  }
+  state.aim = Math.max(-1.3, Math.min(1.3, state.aim));
+  return firing;
+}
+function fightEvents() {
+  const f = state.fight;
+  for (const e of f.events) {
+    events.push(e);
+    if (e.type === 'shoot') sfx.shoot();
+    else if (e.type === 'dmg') { if (e.why === 'hit') { sfx.hit(); if (rng() < 0.5) state.fx.push({ k: 'num', x: e.x, y: e.y - 20, v: e.d, t: 0, life: 0.6 }); } }
+    else if (e.type === 'steam') { sfx.steam(); state.fx.push({ k: 'ring', x: e.x, y: e.y, r: e.r, t: 0, life: 0.4 }); shout('steam', e.x, e.y); }
+    else if (e.type === 'chain') { sfx.chain(); state.fx.push({ k: 'bolt', x1: e.x1, y1: e.y1, x2: e.x2, y2: e.y2, fire: e.fire, ice: e.ice, t: 0, life: 0.22, seed: rng() * 1000 }); shout(e.ice ? 'icechain' : e.fire ? 'firechain' : null, e.x2, e.y2); }
+    else if (e.type === 'kill') { sfx.kill(); for (let i = 0; i < 8; i++) state.fx.push({ k: 'bit', x: e.x, y: e.y, vx: (rng() - 0.5) * 300, vy: (rng() - 0.8) * 300, t: 0, life: 0.5, c: MONSTERS[e.k].color }); }
+    else if (e.type === 'breach') { sfx.breach(); state.run.hearts--; state.shake = 0.3; state.fx.push({ k: 'flash', t: 0, life: 0.3 }); }
+    else if (e.type === 'cleared') {
+      if (state.run.wave === WAVES.length - 1) { state.overlay = { kind: 'win', t: 0 }; sfx.win(); }
+      else { state.overlay = { kind: 'cleared', t: 0 }; sfx.wave(); }
+    }
+  }
+  f.events.length = 0;
+  if (state.run.hearts <= 0 && !state.overlay) { state.overlay = { kind: 'lost', t: 0 }; sfx.lose(); }
+  if (f.t < 1 && state.build.stats.shots > 1 && !state.shownCombo.split) shout('split', f.hero.x + 120, f.hero.y - 60);
+}
+/** A combo's name pops up the first times it fires in a wave, so the build is seen working. */
+function shout(id, x, y) {
+  if (!id) return; state.shownCombo[id] = (state.shownCombo[id] || 0) + 1; if (state.shownCombo[id] > 3) return;
+  const c = COMBOS.find(c => c.id === id), name = c ? c.name : id === 'split' ? `분열 ×${state.build.stats.shots}` : id;
+  state.shout.push({ s: name + '!', x: Math.max(260, Math.min(W - 140, x)), y: Math.max(150, y - 40), t: 0, life: 1.1, col: c ? RUNES[c.a].color : RUNES.split.color });
+}
+function nextAfterWave() {
+  const r = state.run; r.wave++;
+  const shape = r.wave >= 4 ? 2 : r.wave >= 2 ? 1 : 0;
+  r.grew = shape !== r.shape; r.shape = shape;
+  makeDraft(); scene = 'forge'; state.forgeT = 0; state.sel = null; state.drag = null;
+}
+
+// ---- Drawing: runes and the weapon ------------------------------------------------------------
+function drawRune(kind, x, y, s, opts = {}) {
+  const R = RUNES[kind], pad = s * 0.08;
+  rr(x + pad, y + pad, s - 2 * pad, s - 2 * pad, s * 0.16);
+  ctx.fillStyle = '#232b3a'; ctx.fill();
+  ctx.lineWidth = opts.lit ? 4 : 2.5; ctx.strokeStyle = R.color; ctx.globalAlpha = opts.ghost ? 0.5 : 1; ctx.stroke();
+  ctx.save(); ctx.shadowColor = R.color; ctx.shadowBlur = opts.lit ? 18 : 8;
+  text(R.glyph, x + s / 2, y + s * 0.44, s * 0.42, R.color, 'center', '800'); ctx.restore();
+  text(R.name, x + s / 2, y + s * 0.8, s * 0.17, C.text, 'center', '700');
+  if (opts.power && opts.power > 1) { text('×' + opts.power, x + s - pad - 4, y + pad + 12, s * 0.16, C.forgeHot, 'right', '800'); }
+  ctx.globalAlpha = 1;
+}
+function drawWeapon() {
+  const sh = SHAPES[state.run.shape], cols = sh.rows[0].length, rows = sh.rows.length, [ox, oy] = gridOrigin();
+  const w = cols * (CELL + GAP) - GAP, h = rows * (CELL + GAP) - GAP;
+  // the blade behind the cells, pointing right; the hilt on the left
+  ctx.fillStyle = '#2a3242'; ctx.beginPath(); ctx.moveTo(ox - 24, oy - 24); ctx.lineTo(ox + w + 30, oy - 24); ctx.lineTo(ox + w + 90, oy + h / 2); ctx.lineTo(ox + w + 30, oy + h + 24); ctx.lineTo(ox - 24, oy + h + 24); ctx.closePath(); ctx.fill();
+  ctx.strokeStyle = C.steel; ctx.lineWidth = 3; ctx.stroke();
+  ctx.fillStyle = '#5a4b3d'; ctx.fillRect(ox - 90, oy + h / 2 - 18, 66, 36); ctx.fillStyle = C.steelDark; ctx.fillRect(ox - 34, oy - 40, 14, h + 80);
+  text(sh.name, ox - 57, oy + h / 2, 18, C.text);
+}
+function drawForge() {
+  const r = state.run, b = build();
+  ctx.fillStyle = C.bg; ctx.fillRect(0, 0, W, H);
+  // ember glow
+  const g = ctx.createRadialGradient(330, 330, 40, 330, 330, 420); g.addColorStop(0, 'rgba(255,138,42,0.16)'); g.addColorStop(1, 'rgba(255,138,42,0)'); ctx.fillStyle = g; ctx.fillRect(0, 0, 700, H);
+  textOutlined(`대장간 · 파도 ${r.wave + 1} / ${WAVES.length}${r.wave === WAVES.length - 1 ? ' (보스)' : ''}`, 40, 40, 30, C.forge, 'left');
+  for (let i = 0; i < tune.hearts; i++) text(i < r.hearts ? '♥' : '♡', W - 40 - i * 34, 40, 30, i < r.hearts ? C.heart : C.steelDark, 'center');
+  drawWeapon();
+  // cells
+  for (const [x, y] of cells(SHAPES[r.shape])) {
+    const [cx, cy] = cellRect(x, y), k = key(x, y);
+    rr(cx, cy, CELL, CELL, 14); ctx.fillStyle = '#121822'; ctx.fill(); ctx.strokeStyle = C.line; ctx.lineWidth = 2; ctx.stroke();
+    const dragging = state.drag && state.drag.src.cell === k && pointer.moved;
+    if (r.grid[k] && !dragging) drawRune(r.grid[k], cx, cy, CELL, { power: b.power[k], lit: b.links.some(l => key(...l.from) === k || key(...l.to) === k), ghost: state.sel && state.sel.cell === k });
+  }
+  // combo links: a glowing bridge between the two cells, named
+  const pulse = 0.6 + 0.4 * Math.sin(state.t * 5);
+  for (const l of b.links) {
+    const [ax, ay] = cellRect(...l.from), [bx, by] = cellRect(...l.to), mx = (ax + bx) / 2 + CELL / 2, my = (ay + by) / 2 + CELL / 2;
+    const ca = RUNES[l.combo.a].color, cb = RUNES[l.combo.b].color, gr = ctx.createLinearGradient(ax + CELL / 2, ay + CELL / 2, bx + CELL / 2, by + CELL / 2); gr.addColorStop(0, ca); gr.addColorStop(1, cb);
+    ctx.save(); ctx.globalAlpha = pulse; ctx.shadowColor = ca; ctx.shadowBlur = 20; ctx.fillStyle = gr;
+    if (l.from[1] === l.to[1]) ctx.fillRect(mx - 16, my - 7, 32, 14); else ctx.fillRect(mx - 7, my - 16, 14, 32);
+    ctx.restore();
+  }
+  { // the working combos, named under the weapon
+    const [, oy] = gridOrigin(), rows = SHAPES[r.shape].rows.length, y = oy + rows * (CELL + GAP) + 44;
+    const counts = {}; for (const l of b.links) counts[l.combo.name] = (counts[l.combo.name] || 0) + 1;
+    const names = Object.entries(counts).map(([n, c]) => c > 1 ? `${n} ×${c}` : n);
+    if (names.length) textOutlined('⚡ ' + names.join('  ·  '), 330, Math.min(y, 535), 22, C.forgeHot);
+  }
+  // stats
+  const s = b.stats, sy = 600;
+  rr(30, sy - 30, 640, 112, 12); ctx.fillStyle = C.panel; ctx.fill();
+  const items = [['피해', s.damage.toFixed(1)], ['연사', s.rate.toFixed(1) + '/초'], ['화살', s.shots + '발'], ['튕김', s.chains + '번'], ['느려짐', Math.round(s.slow * 100) + '%'], ['불', s.burn ? s.burn.toFixed(1) + '/초' : '-']];
+  items.forEach(([k, v], i) => { text(k, 80 + i * 104, sy - 6, 16, C.dim); text(v, 80 + i * 104, sy + 24, 24, C.text, 'center', '800'); });
+  text(b.links.length ? `조합 ${b.links.length}개 작동 중` : '붙은 룬끼리 조합이 생겨요 (오른쪽 조합표)', 350, sy + 62, 16, b.links.length ? C.forgeHot : C.dim, 'center', '700');
+  // right side: draft, or the combo book and the hand
+  if (r.draft) {
+    textOutlined(r.wave === 0 ? '룬 하나를 골라요' : `파도 ${r.wave} 막음! 룬 하나를 골라요`, 980, 90, 28, C.white);
+    r.draft.forEach((kind, i) => {
+      const [x, y, w, h] = draftRect(i), hov = inRect(pointer.x, pointer.y, draftRect(i));
+      rr(x, y, w, h, 16); ctx.fillStyle = hov ? '#2a3448' : C.panel; ctx.fill(); ctx.strokeStyle = RUNES[kind].color; ctx.lineWidth = hov ? 4 : 2; ctx.stroke();
+      drawRune(kind, x + 22, y + 12, w - 44, { lit: hov });
+      wrap(RUNES[kind].says, x + w / 2, y + h - 40, w - 20, 16);
+      text(`${i + 1}`, x + 18, y + 20, 16, C.dim);
+    });
+    if (r.grew) textOutlined(`무기가 ${SHAPES[r.shape].name}(으)로 커졌어요: 칸이 늘었어요`, 330, 110, 22, C.forgeHot);
+  } else {
+    text('조합표: 두 룬을 옆에 붙이면', 730, 100, 20, C.text, 'left');
+    const active = new Set(b.links.map(l => l.combo.id));
+    COMBOS.forEach((c, i) => {
+      const y = 140 + i * 56, on = active.has(c.id);
+      rr(720, y - 22, 520, 46, 10); ctx.fillStyle = on ? 'rgba(255,138,42,0.18)' : C.panel; ctx.fill(); if (on) { ctx.strokeStyle = C.forge; ctx.lineWidth = 2; ctx.stroke(); }
+      text(RUNES[c.a].glyph, 750, y, 24, RUNES[c.a].color); text('+', 778, y, 20, C.dim); text(RUNES[c.b].glyph, 806, y, 24, RUNES[c.b].color);
+      text(c.name, 840, y, 20, on ? C.forgeHot : C.text, 'left', '800'); text(c.says, 970, y, 15, C.dim, 'left', '600');
+    });
+    text('증폭(增)은 붙은 룬의 힘을 두 배로', 730, 370, 16, C.dim, 'left', '600');
+    text('손에 든 룬: 끌어서 무기 칸에 넣어요', 730, 404, 18, C.text, 'left');
+  }
+  for (let i = 0; i < Math.max(5, r.hand.length); i++) {
+    const [x, y, w, h] = handRect(i); rr(x, y, w, h, 12); ctx.fillStyle = '#121822'; ctx.fill(); ctx.strokeStyle = C.line; ctx.lineWidth = 1.5; ctx.stroke();
+    const dragging = state.drag && state.drag.src.hand === i && pointer.moved;
+    if (r.hand[i] && !dragging && !r.draft) drawRune(r.hand[i], x, y, w, { ghost: state.sel && state.sel.hand === i });
+    else if (r.hand[i] && r.draft) drawRune(r.hand[i], x, y, w, { ghost: true });
+  }
+  // the start button
+  const ready = !r.draft;
+  rr(...BTN, 14); ctx.fillStyle = ready ? C.forge : C.steelDark; ctx.fill();
+  text(r.wave === WAVES.length - 1 ? '보스와 싸우기 ▶' : '전투 시작 ▶', BTN[0] + BTN[2] / 2, BTN[1] + BTN[3] / 2, 26, ready ? C.ink : C.dim, 'center', '800');
+  // hint line
+  if (!r.draft && r.wave === 0 && !Object.keys(r.grid).length) { const a = 0.6 + 0.4 * Math.sin(state.t * 4); ctx.globalAlpha = a; textOutlined('손에 든 룬을 끌어서 무기 칸에 놓아요', 330, 110, 24, C.white); ctx.globalAlpha = 1; }
+  else if (state.sel) textOutlined('놓을 칸을 탭하세요', 330, 110, 24, C.white);
+  // the rune in the hand of the pointer
+  if (state.drag && pointer.moved) drawRune(state.drag.kind, pointer.x - CELL / 2, pointer.y - CELL / 2, CELL, { lit: true });
+  if (state.comboFlash > 0) { ctx.fillStyle = `rgba(255,210,122,${state.comboFlash * 0.18})`; ctx.fillRect(0, 0, W, H); }
+}
+function wrap(s, x, y, w, size) {
+  ctx.font = `600 ${size}px ${FONT}`; const words = s.split(' '); let line = '', lines = [];
+  for (const wd of words) { const t = line ? line + ' ' + wd : wd; if (ctx.measureText(t).width > w && line) { lines.push(line); line = wd; } else line = t; }
+  lines.push(line); lines.forEach((l, i) => text(l, x, y + i * (size + 4), size, C.dim, 'center', '600'));
+}
+
+// ---- Drawing: the fight ----------------------------------------------------------------------
+function drawMonster(m) {
+  const M = MONSTERS[m.k], col = m.hitT > 0 ? C.white : M.color;
+  ctx.fillStyle = 'rgba(0,0,0,0.3)'; ctx.beginPath(); ctx.ellipse(m.x, m.y + m.r * 0.9, m.r, m.r * 0.3, 0, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = col; ctx.beginPath(); ctx.arc(m.x, m.y, m.r, 0, Math.PI * 2); ctx.fill();
+  if (m.k === 'brute' || m.k === 'boss') { ctx.fillStyle = '#c9c1ab'; for (const s of [-1, 1]) { ctx.beginPath(); ctx.moveTo(m.x + s * m.r * 0.4, m.y - m.r * 0.8); ctx.lineTo(m.x + s * m.r * 0.7, m.y - m.r * 1.35); ctx.lineTo(m.x + s * m.r * 0.15, m.y - m.r * 0.95); ctx.fill(); } }
+  ctx.fillStyle = '#d8ff6a'; for (const s of [-1, 1]) { ctx.beginPath(); ctx.arc(m.x - m.r * 0.35 + s * m.r * 0.22, m.y - m.r * 0.15, m.r * 0.12, 0, Math.PI * 2); ctx.fill(); }
+  if (m.slowT > 0) { ctx.strokeStyle = RUNES.frost.color; ctx.lineWidth = 3; ctx.beginPath(); ctx.arc(m.x, m.y, m.r + 4, 0, Math.PI * 2); ctx.stroke(); }
+  if (m.burnT > 0) { ctx.fillStyle = RUNES.fire.color; for (let i = 0; i < 3; i++) { const a = state.t * 8 + i * 2.1; ctx.beginPath(); ctx.arc(m.x + Math.cos(a) * m.r * 0.6, m.y - m.r * 0.6 - Math.abs(Math.sin(a * 1.3)) * 10, 4, 0, Math.PI * 2); ctx.fill(); } }
+  if (m.hp < m.max) { ctx.fillStyle = '#000a'; ctx.fillRect(m.x - m.r, m.y - m.r - 14, m.r * 2, 6); ctx.fillStyle = C.heart; ctx.fillRect(m.x - m.r, m.y - m.r - 14, m.r * 2 * Math.max(0, m.hp / m.max), 6); }
+}
+function drawFight() {
+  const f = state.fight, h = f.hero, T = tune;
+  ctx.save(); if (state.shake > 0) ctx.translate((rng() - 0.5) * 12 * state.shake / 0.3, (rng() - 0.5) * 12 * state.shake / 0.3);
+  ctx.fillStyle = C.bg; ctx.fillRect(-20, -20, W + 40, H + 40);
+  ctx.fillStyle = C.ground; ctx.fillRect(-20, H * 0.18, W + 40, H);
+  for (let i = 0; i < 14; i++) { ctx.fillStyle = C.groundHi; ctx.fillRect((i * 173) % W, H * 0.25 + ((i * 97) % 420), 60, 6); }
+  // the forge gate: the wall the monsters must not pass
+  ctx.fillStyle = '#2a3242'; ctx.fillRect(0, H * 0.18, T.wallX, H); ctx.fillStyle = C.forge; ctx.globalAlpha = 0.5 + 0.2 * Math.sin(state.t * 3); ctx.fillRect(T.wallX - 6, H * 0.18, 6, H); ctx.globalAlpha = 1;
+  // aim line
+  ctx.strokeStyle = 'rgba(255,210,122,0.5)'; ctx.setLineDash([10, 10]); ctx.lineWidth = 2; ctx.beginPath(); ctx.moveTo(h.x + 30, h.y - 18); ctx.lineTo(h.x + 30 + Math.cos(state.aim) * 380, h.y - 18 + Math.sin(state.aim) * 380); ctx.stroke(); ctx.setLineDash([]);
+  // the archer smith
+  ctx.fillStyle = '#5a4b3d'; ctx.beginPath(); ctx.arc(h.x, h.y, 26, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = '#e0c9a6'; ctx.beginPath(); ctx.arc(h.x, h.y - 34, 15, 0, Math.PI * 2); ctx.fill();
+  ctx.save(); ctx.translate(h.x + 10, h.y - 18); ctx.rotate(state.aim); ctx.strokeStyle = C.steel; ctx.lineWidth = 5; ctx.beginPath(); ctx.arc(10, 0, 30, -1.2, 1.2); ctx.stroke(); ctx.restore();
+  for (const m of f.mons) drawMonster(m);
+  // shots: coloured by the runes in the weapon
+  const runeCols = [...new Set(Object.values(state.run.grid))].filter(k => k !== 'amp' && k !== 'haste' && k !== 'split').map(k => RUNES[k].color);
+  for (const p of f.shots) { ctx.strokeStyle = runeCols[0] || C.forgeHot; ctx.lineWidth = 4; ctx.beginPath(); ctx.moveTo(p.x, p.y); ctx.lineTo(p.x - p.vx * 0.025, p.y - p.vy * 0.025); ctx.stroke(); if (runeCols[1]) { ctx.fillStyle = runeCols[1]; ctx.beginPath(); ctx.arc(p.x, p.y, 3.5, 0, Math.PI * 2); ctx.fill(); } }
+  for (const e of state.fx) {
+    const a = 1 - e.t / e.life;
+    if (e.k === 'ring') { ctx.strokeStyle = `rgba(255,240,220,${a})`; ctx.lineWidth = 6 * a + 1; ctx.beginPath(); ctx.arc(e.x, e.y, e.r * (0.4 + 0.6 * e.t / e.life), 0, Math.PI * 2); ctx.stroke(); ctx.fillStyle = `rgba(200,220,255,${a * 0.25})`; ctx.fill(); }
+    else if (e.k === 'bolt') { ctx.strokeStyle = e.ice ? RUNES.frost.color : e.fire ? RUNES.fire.color : RUNES.bolt.color; ctx.globalAlpha = a; ctx.lineWidth = 3; ctx.beginPath(); ctx.moveTo(e.x1, e.y1); for (let i = 1; i < 6; i++) { const u = i / 6, j = Math.sin(e.seed + i * 7) * 14; ctx.lineTo(e.x1 + (e.x2 - e.x1) * u + j, e.y1 + (e.y2 - e.y1) * u - j); } ctx.lineTo(e.x2, e.y2); ctx.stroke(); ctx.globalAlpha = 1; }
+    else if (e.k === 'bit') { ctx.fillStyle = e.c; ctx.globalAlpha = a; ctx.fillRect(e.x - 4, e.y - 4, 8, 8); ctx.globalAlpha = 1; }
+    else if (e.k === 'num') { ctx.globalAlpha = a; text(e.v >= 10 ? Math.round(e.v) : e.v.toFixed(1), e.x, e.y - e.t * 40, 16, C.white); ctx.globalAlpha = 1; }
+    else if (e.k === 'flash') { ctx.fillStyle = `rgba(255,90,106,${a * 0.35})`; ctx.fillRect(-20, -20, W + 40, H + 40); }
+  }
+  for (const s of state.shout) { const a = Math.min(1, 2 * (1 - s.t / s.life)); ctx.globalAlpha = a; textOutlined(s.s, s.x, s.y - s.t * 30, 26, s.col); ctx.globalAlpha = 1; }
+  ctx.restore();
+  // HUD: the wave, the hearts, the weapon in small
+  ctx.fillStyle = 'rgba(12,15,22,0.75)'; ctx.fillRect(0, 0, W, 112);
+  const left = f.queue.length + f.mons.length;
+  text(`파도 ${state.run.wave + 1} / ${WAVES.length}${state.run.wave === WAVES.length - 1 ? ' · 보스' : ''}`, 24, 30, 24, C.text, 'left', '800');
+  text(`남은 괴물 ${left}`, 24, 64, 18, C.dim, 'left', '700');
+  for (let i = 0; i < tune.hearts; i++) text(i < state.run.hearts ? '♥' : '♡', W - 36 - i * 32, 32, 28, i < state.run.hearts ? C.heart : C.steelDark);
+  drawMiniWeapon(260, 12);
+  const s = state.build.stats; text(`피해 ${s.damage.toFixed(1)} · 연사 ${s.rate.toFixed(1)} · 화살 ${s.shots} · 튕김 ${s.chains}`, W - 24, 72, 17, C.dim, 'right', '700');
+  if (state.fightT < 4 && state.run.wave === 0 && !state.demo) { const a = 0.6 + 0.4 * Math.sin(state.t * 4); ctx.globalAlpha = a; textOutlined('화면을 누르고 있으면 그쪽으로 쏴요', W / 2, 660, 26, C.white); ctx.globalAlpha = 1; }
+  if (state.overlay) drawFightOverlay();
+}
+function drawMiniWeapon(x0, y0) {
+  const sh = SHAPES[state.run.shape], s = 40, g = 4, b = state.build;
+  for (const [x, y] of cells(sh)) { const k = key(x, y), px = x0 + x * (s + g), py = y0 + y * (s + g) * (sh.rows.length > 2 ? 0.66 : 1); if (state.run.grid[k]) drawRune(state.run.grid[k], px, py, s * (sh.rows.length > 2 ? 0.66 : 1), { lit: b.links.some(l => key(...l.from) === k || key(...l.to) === k) }); }
+  const names = [...new Set(b.links.map(l => l.combo.name))];
+  text(names.length ? '조합: ' + names.join(', ') : '', x0 + 150, 30, 18, C.forgeHot, 'left', '800');
+}
+function drawFightOverlay() {
+  const o = state.overlay;
+  ctx.fillStyle = 'rgba(10,13,20,0.6)'; ctx.fillRect(0, 0, W, H);
+  if (o.kind === 'cleared') { textOutlined(`파도 ${state.run.wave + 1} 막음!`, W / 2, 300, 60, C.forge); text('탭하거나 Enter: 대장간으로 (새 룬 고르기)', W / 2, 390, 24, C.dim, 'center', '600'); }
+  else if (o.kind === 'win') { textOutlined('거인을 쓰러뜨렸다!', W / 2, 280, 64, C.forge); text(`남은 하트 ${state.run.hearts} · 마지막 무기 ${SHAPES[state.run.shape].name}`, W / 2, 360, 26, C.text); text('탭하거나 Enter: 결과 보기', W / 2, 430, 24, C.dim, 'center', '600'); }
+  else { textOutlined('대장간 문이 뚫렸다', W / 2, 290, 56, C.heart); text(`파도 ${state.run.wave + 1}에서 · 탭하거나 R: 처음부터 다시`, W / 2, 370, 24, C.dim, 'center', '600'); }
+}
+
+// ---- Scenes ------------------------------------------------------------------------------------
+const scenes = {
+  figures: { // every figure in the game, named, to check their outlines
+    update(dt) { state.t += dt; },
+    draw() {
+      ctx.fillStyle = C.bg; ctx.fillRect(0, 0, W, H); text('등장하는 것들', W / 2, 50, 34, C.text);
+      KINDS.forEach((k, i) => drawRune(k, 140 + i * 170, 110, 120, { lit: true }));
+      const mons = ['slime', 'runner', 'brute', 'boss'];
+      mons.forEach((k, i) => { const M = MONSTERS[k], x = 300 + i * 230, y = 420; drawMonster({ k, x, y, r: M.r, hp: 1, max: 1, hitT: 0, slowT: i === 1 ? 1 : 0, burnT: i === 2 ? 1 : 0 }); text(M.name, x, y + M.r + 50, 20, C.text); });
+      const hx = 120, hy = 420; ctx.fillStyle = '#5a4b3d'; ctx.beginPath(); ctx.arc(hx, hy, 26, 0, Math.PI * 2); ctx.fill(); ctx.fillStyle = '#e0c9a6'; ctx.beginPath(); ctx.arc(hx, hy - 34, 15, 0, Math.PI * 2); ctx.fill();
+      ctx.strokeStyle = C.steel; ctx.lineWidth = 5; ctx.beginPath(); ctx.arc(hx + 20, hy - 18, 30, -1.2, 1.2); ctx.stroke(); text('궁수 대장장이', hx, hy + 76, 20, C.text);
+      text('느려짐(고블린) · 불붙음(오우거)', W / 2, 640, 18, C.dim, 'center', '600');
+    },
+  },
+  title: {
+    update(dt) { state.t += dt; if (pointer.released || pressed('Enter') || pressed('Space') || state.demo) { pointer.released = false; pointer.pressed = false; newRun(); } },
+    draw() {
+      ctx.fillStyle = C.bg; ctx.fillRect(0, 0, W, H);
+      const g = ctx.createRadialGradient(W / 2, 330, 40, W / 2, 330, 520); g.addColorStop(0, 'rgba(255,138,42,0.2)'); g.addColorStop(1, 'rgba(255,138,42,0)'); ctx.fillStyle = g; ctx.fillRect(0, 0, W, H);
+      textOutlined('룬 대장간', W / 2, 140, 84, C.forge);
+      text('룬을 끼워 짜고, 내 손으로 쏴서 확인한다', W / 2, 215, 28, C.text, 'center', '600');
+      KINDS.forEach((k, i) => drawRune(k, W / 2 - 3 * 116 + i * 116 + 6, 270, 104, { lit: Math.floor(state.t * 1.5) % 6 === i }));
+      const steps = [['1. 고르기', '파도마다 룬 3개 중 1개'], ['2. 끼우기', '무기 칸에 끌어 넣기, 붙이면 조합'], ['3. 쏘기', '누르고 있는 쪽으로 화살']];
+      steps.forEach(([a, b], i) => { const x = W / 2 + (i - 1) * 330; rr(x - 150, 420, 300, 92, 12); ctx.fillStyle = C.panel; ctx.fill(); text(a, x, 450, 24, C.forgeHot, 'center', '800'); text(b, x, 484, 17, C.dim, 'center', '600'); });
+      text('키보드: 숫자로 룬 고르기 · Enter 전투 · ↑↓ 조준 · Space 쏘기 · F 자동 조준 · M 소리', W / 2, 570, 17, C.dim, 'center', '500');
+      const a = 0.6 + 0.4 * Math.sin(state.t * 4); ctx.globalAlpha = a; textOutlined('탭하거나 Enter로 시작', W / 2, 650, 30, C.white); ctx.globalAlpha = 1;
+    },
+  },
+  forge: {
+    update(dt) {
+      state.t += dt; state.forgeT += dt; state.comboFlash = Math.max(0, (state.comboFlash || 0) - dt * 2);
+      if (state.demo) { // pick the draft that builds best, place everything, then fight
+        const r = state.run;
+        if (state.forgeT > 0.8 && r.draft) { let best = r.draft[0], bs = -1; for (const o of r.draft) { const g = autoPlace([...r.hand, ...Object.values(r.grid), o], SHAPES[r.shape], tuneValues()); const sc = score(computeBuild(g, tuneValues())); if (sc > bs) { bs = sc; best = o; } } r.hand.push(best); r.draft = null; state.forgeT = 0.8; sfx.place(); }
+        else if (state.forgeT > 1.6 && !r.draft && !state.arranged) { autoArrange(); state.arranged = true; sfx.combo(); }
+        else if (state.forgeT > 2.6 && !r.draft && state.arranged) { state.arranged = false; startFight(); }
+        return;
+      }
+      forgeInput();
+    },
+    draw() { drawForge(); },
+  },
+  play: { // the fight
+    update(dt) {
+      state.t += dt; state.fightT += dt; state.shake = Math.max(0, (state.shake || 0) - dt);
+      for (const e of state.fx) { e.t += dt; if (e.k === 'bit') { e.x += e.vx * dt; e.y += e.vy * dt; e.vy += 600 * dt; } }
+      state.fx = state.fx.filter(e => e.t < e.life); for (const s of state.shout) s.t += dt; state.shout = state.shout.filter(s => s.t < s.life);
+      const o = state.overlay;
+      if (o) {
+        o.t += dt; const tap = pointer.released; pointer.released = false; pointer.pressed = false;
+        if (o.t > 0.5 && (tap || pressed('Enter') || pressed('Space') || pressed('KeyR') || (state.demo && o.t > 1.2))) {
+          if (o.kind === 'cleared') nextAfterWave();
+          else if (o.kind === 'win') scene = 'results';
+          else { seed = (seed + 101) | 0; newRun(); }
+        }
+        return;
+      }
+      pointer.pressed = false; pointer.released = false;
+      const firing = fightInput(dt);
+      state.fight.step(dt, state.aim, firing);
+      fightEvents();
+    },
+    draw() { drawFight(); },
+  },
+  results: {
+    update(dt) { state.t += dt; if (pointer.released || pressed('Enter') || pressed('KeyR')) { pointer.released = false; seed = (seed + 7) | 0; newRun(); } },
+    draw() {
+      ctx.fillStyle = C.bg; ctx.fillRect(0, 0, W, H);
+      textOutlined('대장간을 지켰다', W / 2, 110, 60, C.forge);
+      text(`남은 하트 ${state.run.hearts} / ${tune.hearts}`, W / 2, 180, 26, C.text);
+      const b = build(), sh = SHAPES[state.run.shape];
+      text('마지막 무기', W / 2, 240, 22, C.dim);
+      const s = 92; cells(sh).forEach(([x, y]) => { const k = key(x, y); const px = W / 2 - 1.5 * (s + 8) + x * (s + 8), py = 270 + y * (s + 8); rr(px, py, s, s, 12); ctx.fillStyle = '#121822'; ctx.fill(); if (state.run.grid[k]) drawRune(state.run.grid[k], px, py, s, { lit: true, power: b.power[k] }); });
+      const names = [...new Set(b.links.map(l => l.combo.name))];
+      text(names.length ? '조합: ' + names.join(' · ') : '조합 없이 이겼어요', W / 2, 600, 24, C.forgeHot, 'center', '800');
+      text('탭하거나 Enter: 새 판 (다른 룬이 나와요)', W / 2, 660, 22, C.dim, 'center', '600');
+    },
+  },
+};
+
+// ---- Loop: fixed step, frame time clamped ------------------------------------------------------
+function step() {
+  if (pressed('KeyM')) { setMuted(!muted); hit.delete('KeyM'); }
+  scenes[scene].update(STEP); hit.clear();
+}
+let last, acc = 0;
+function tick() {
+  const now = clock.now(); acc += Math.min(now - last, 0.25); last = now;
+  while (acc >= STEP) { step(); acc -= STEP; }
+  drawFrame();
+}
+function drawFrame() { scenes[scene].draw(); if (muted) text('소리 꺼짐 (M)', W - 24, H - 20, 16, C.dim, 'right', '600'); }
+function frame() { tick(); requestAnimationFrame(frame); }
+function timer() { if (document.visibilityState === 'visible' && clock.now() - last > 0.1) tick(); }
+
+window.game = {
+  get scene() { return scene; },
+  get state() { return state; },
+  press(code) { hit.add(code); },
+  hold(code, on) { on ? down.add(code) : down.delete(code); },
+  get events() { return events; },
+  step(n = 1, draw = true) { for (let i = 0; i < n; i++) step(); if (draw) drawFrame(); },
+};
+
+reset();
+scene = params.get('scene') || 'title';
+if (scene === 'forge' || scene === 'play') { newRun(); if (scene === 'play') { state.run.hand.push(state.run.draft[0]); state.run.draft = null; autoArrange(); startFight(); } }
+last = clock.now();
+if (params.get('manual') === '1') drawFrame();
+else { requestAnimationFrame(frame); setInterval(timer, 50); }
+</script>
+</body>
+</html>
